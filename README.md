@@ -148,6 +148,29 @@ Prompts sent via Telegram on a schedule to encourage regular reflection. Replies
 
 Manage via `/reflect list`, `/reflect pause <id>`, `/reflect trigger <id>`, etc.
 
+### Knowledge Wiki
+
+The scripts named `wiki_*.py` build a wiki from the full texts behind your saved notes,
+in `wiki/` in the vault. It has one page per source and one per topic, where a topic page
+says what the sources agree on and where they differ. `wiki/CLAUDE.md` in the vault holds
+the rules.
+
+```sh
+export PATH="$HOME/.local/bin:$PATH"
+.venv/bin/python local/wiki_update.py             # add every saved note that is not in yet
+.venv/bin/python local/wiki_ingest.py <slug>      # add one source staged by wiki_fetch.py
+.venv/bin/python local/wiki_query.py "<question>" # answer a question from the wiki
+```
+
+Claude Opus writes. GPT Sol, through Codex, then checks each new or edited page against the
+full sources, and a correction goes in only if the passage it quotes is in the source.
+Anything else becomes a visible warning on the page. Nothing is published unless
+`wiki_lint.py` passes.
+
+`wiki_update.py` is meant for a weekly timer. With `--notify` it sends a Telegram message
+when it added something or something went wrong. Sources that fail stay queued for the next
+run, and two failures in a row end the run, as that usually means a usage limit.
+
 ### GitHub Pages (Optional)
 
 Each saved note is rendered as a standalone HTML page with UUID-based URLs, deployed to a private GitHub repo. Mobile-friendly reading with no public listing.
