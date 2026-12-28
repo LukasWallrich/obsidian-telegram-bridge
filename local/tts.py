@@ -1,10 +1,9 @@
 """Speech synthesis for saved notes.
 
 Reads a note's takeaways and summary aloud so a new note can be listened to on
-the phone. Fish Audio S2.1 Pro serves the audio through OpenRouter's free tier;
-Kokoro 82M in bm_george is the paid fallback at about $0.004 per thousand words.
-Both were picked from the listening test at
-https://lukaswallrich.github.io/openclaw_projects/projects/obsidian-voice-listening-test/
+the phone. Fish Audio S3 Pro serves the audio through OpenRouter, on the free
+tier while that lasts and then at about $0.09 a note in the same voice. Kokoro
+82M in bm_george, at under a cent a note, is the last resort.
 
 Every response is checked with ffprobe before it is used: these endpoints answer
 HTTP 200 with an error body or raw PCM often enough that trusting the status
@@ -26,9 +25,14 @@ logger = logging.getLogger(__name__)
 
 SPEECH_URL = "https://openrouter.ai/api/v1/audio/speech"
 
+# "Briony" in Fish Audio's own voice library: lively British female, for science communication.
+# Any voice ID from https://fish.audio works here.
+FISH_VOICE = "10b2254869cf4340bdb801928e2fc88e"
+
 # Tried in order; the first that returns real audio wins.
 VOICES = [
-    ("fish-audio/s2.1-pro-free:free", "alloy"),
+    ("fish-audio/s3-pro:free", FISH_VOICE),
+    ("fish-audio/s3-pro", FISH_VOICE),
     ("hexgrad/kokoro-82m", "bm_george"),
 ]
 

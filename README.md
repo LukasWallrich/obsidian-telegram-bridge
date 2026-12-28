@@ -68,12 +68,12 @@ directly under the note's title so the player sits at the top in Obsidian and on
 the published page, and sent to Telegram as a voice message replying to the
 confirmation.
 
-Fish Audio S2.1 Pro reads the text through OpenRouter's free tier, with Kokoro
-82M in `bm_george` as the paid fallback at about $0.004 per thousand words. Both
-were chosen from a [listening test of seventeen cheap
-voices](https://lukaswallrich.github.io/openclaw_projects/projects/obsidian-voice-listening-test/).
-Set `OPENROUTER_API_KEY` in `.env` to switch it on; without the key, notes are
-saved silently.
+Fish Audio S3 Pro reads the text through OpenRouter in the British voice "Briony".
+It uses the free tier and moves to the paid version of the same voice, at about
+$0.09 a note, when the free one fails. Kokoro 82M in `bm_george` is the last
+resort. The voices are listed at the top of `local/tts.py`. Set
+`OPENROUTER_API_KEY` to switch speech on; without the key, notes are saved
+silently.
 
 Long scripts are split between paragraphs into requests of up to 2,000
 characters, then joined and re-encoded. Every response is checked with ffprobe
@@ -91,8 +91,9 @@ the PATH of a non-login shell. `--force` re-narrates notes that already have
 audio, which is what to use after changing the script prompt.
 
 It works newest first, skips notes whose audio already exists, and can be stopped
-and restarted. Its pacing stays inside OpenRouter's free-tier allowance of 20
-requests a minute and 1,000 a day.
+and restarted. Its pacing stays inside the free tier's 20 requests a minute. Notes
+the free tier refuses move to the paid voice at about $0.09 each, so use `--limit`
+on long runs.
 
 ### Bot Commands
 
@@ -159,7 +160,7 @@ claude_knowledge/
 │   ├── poller.py           # Main loop: poll, group sessions, invoke Claude
 │   ├── media.py            # Voice (Whisper), URL (Jina), PDF, image handlers
 │   ├── pages.py            # Render notes to HTML, publish to GitHub Pages
-│   ├── tts.py              # Read a note aloud (Fish Audio, Kokoro fallback)
+│   ├── tts.py              # Read a note aloud (Fish Audio S3 Pro, Kokoro fallback)
 │   ├── backfill_audio.py   # One-off: narrate notes saved before tts.py existed
 │   ├── reflections.py      # Scheduled reflection chains (config, send, process)
 │   ├── revisit.py          # Spaced-repetition note revisiting (/revisit command)

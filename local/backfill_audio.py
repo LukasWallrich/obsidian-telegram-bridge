@@ -6,8 +6,8 @@ already existed, and can be stopped and restarted: a note whose audio file
 already decodes is skipped, so a re-run only fills the gaps.
 
 The free tier allows 20 requests a minute, and a note takes one request per
-2,000 characters, so the pacing below stays well inside it. Anything Fish Audio
-refuses falls back to Kokoro bm_george at about $0.004 per thousand words.
+2,000 characters, so the pacing below stays well inside it. Notes the free tier
+refuses move to the paid voice at about $0.09 each, so use --limit on long runs.
 
 Usage (from the repository root):
     .venv/bin/python local/backfill_audio.py [--limit N] [--dry-run]
