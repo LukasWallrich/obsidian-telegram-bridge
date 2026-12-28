@@ -309,6 +309,18 @@ def extract_video_id(url: str) -> str | None:
     return m.group(1) if m else None
 
 
+def _video_title(video_id: str) -> str:
+    """Title and channel lines: automatic captions garble names that the title usually spells out."""
+    try:
+        r = httpx.get("https://www.youtube.com/oembed", timeout=15,
+                      params={"url": f"https://www.youtube.com/watch?v={video_id}", "format": "json"})
+        r.raise_for_status()
+        return f"Title: {r.json()['title']}\nChannel: {r.json()['author_name']}\n"
+    except Exception as exc:
+        logger.warning("No YouTube title for %s: %s", video_id, exc)
+        return ""
+
+
 def fetch_youtube_transcript(url: str) -> tuple[str | None, bool]:
     """
     Fetch the transcript for a YouTube video.
@@ -331,6 +343,7 @@ def fetch_youtube_transcript(url: str) -> tuple[str | None, bool]:
         language = transcript.language
         header = (
             f"[YouTube Video Transcript]\n"
+            f"{_video_title(video_id)}"
             f"URL: {url}\n"
             f"Language: {language}\n\n"
         )
