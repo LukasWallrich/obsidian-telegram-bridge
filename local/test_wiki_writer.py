@@ -1,9 +1,13 @@
+import json
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).parent))
+import wiki_ingest  # noqa: E402
 from wiki_ingest import model_used, newest, prepend_log, snapshot, stamp_writer  # noqa: E402
 
 PAGE = """---
@@ -67,6 +71,20 @@ class WriterModelTests(unittest.TestCase):
                 prepend_log(Path(tmp), entry + "\n\nText.\n")
             self.assertEqual(log.read_text(), "# Wiki log\n\n- [[log-2026-09]]\n\n"
                              "## [2026-10-02] ingest | b\n\nText.\n\n## [2026-10-01] ingest | a\n\nText.\n")
+
+    def test_a_shortened_description_may_have_an_apostrophe(self):
+        page = "wiki/sources/a-2026.md"
+        replies = [SimpleNamespace(returncode=0, stdout=json.dumps({"result": json.dumps({page: text})}))
+                   for text in ("A [[link]].", "A talk: the author's view.")]
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "wiki" / "sources").mkdir(parents=True)
+            (Path(tmp) / page).write_text(PAGE.format(by="opus", body="Text."))
+            (Path(tmp) / "wiki" / "index.md").write_text("- [[a-2026]]: old words\n")
+            with patch.object(wiki_ingest, "claude_run", side_effect=replies):
+                wiki_ingest.tidy_descriptions(Path(tmp), [f"{page}: description longer than 40 words"])
+            written = wiki_ingest.split_page((Path(tmp) / page).read_text())[0]
+            self.assertEqual(written["description"], "A talk: the author's view.")
+            self.assertEqual((Path(tmp) / "wiki/index.md").read_text(), "- [[a-2026]]: A talk: the author's view.\n")
 
 
 if __name__ == "__main__":
