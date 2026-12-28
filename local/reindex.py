@@ -58,6 +58,8 @@ def iter_notes(vault: Path):
         rel_parts = md.relative_to(vault).parts
         if any(part in EXCLUDED_DIRS for part in rel_parts[:-1]):
             continue
+        if md.relative_to(vault).as_posix() in {"wiki/CLAUDE.md", "wiki/AGENTS.md", "wiki/log.md"} or rel_parts[:3] == ("wiki", "questions", "archive") or rel_parts[:2] == ("wiki", "log-archive"):
+            continue
         if md.stem == "Untitled":
             continue
         try:

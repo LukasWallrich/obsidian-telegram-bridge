@@ -22,6 +22,7 @@ logger = logging.getLogger("bridge.pages")
 
 _TEMPLATE_DIR = Path(__file__).resolve().parent.parent / "templates"
 _IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".svg"}
+_AUDIO_EXTS = {".mp3", ".ogg", ".m4a", ".wav"}
 
 # ---------------------------------------------------------------------------
 # Slug map — bidirectional title ↔ slug mapping persisted as JSON
@@ -44,10 +45,12 @@ class SlugMap:
             self._rebuild_short_index()
 
     def _rebuild_short_index(self) -> None:
+        # An undated [[Title]] keeps pointing at the earliest note with that title:
+        # a later note with the same name must not take over existing links.
         self._short_index = {}
-        for title, slug in self.data.items():
+        for title in sorted(self.data):
             short = _DATE_PREFIX_RE.sub("", title)
-            self._short_index[short] = slug
+            self._short_index.setdefault(short, self.data[title])
 
     def _save(self) -> None:
         self.map_file.write_text(json.dumps(self.data, indent=2, ensure_ascii=False))
@@ -93,7 +96,8 @@ def parse_frontmatter(text: str) -> tuple[dict, str]:
 # Wikilink resolution
 # ---------------------------------------------------------------------------
 
-_WIKILINK_RE = re.compile(r"\[\[([^\]|]+?)(?:\|([^\]]+?))?\]\]")
+# The lookbehind leaves ![[embeds]] alone, so embed_attachments still sees them.
+_WIKILINK_RE = re.compile(r"(?<!!)\[\[([^\]|]+?)(?:\|([^\]]+?))?\]\]")
 
 
 def resolve_wikilinks(md: str, slug_map: SlugMap, base_url: str) -> str:
@@ -163,6 +167,15 @@ def embed_attachments(
                 return f'<img src="img/{slug}/{filename}" alt="{Path(filename).stem}">'
             return f'<span class="img-placeholder">Image not found: {filename}</span>'
 
+        if ext in _AUDIO_EXTS:
+            if src_file.exists():
+                dest_dir = pages_repo / "audio" / slug
+                dest_dir.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src_file, dest_dir / filename)
+                return (f'<audio controls preload="none" '
+                        f'src="audio/{slug}/{filename}"></audio>')
+            return f'<span class="img-placeholder">Audio not found: {filename}</span>'
+
         # Non-image attachments (PDFs, docs) — just mention them
         return f'<p><em>Attachment: {filename}</em></p>'
 
@@ -172,6 +185,124 @@ def embed_attachments(
 # ---------------------------------------------------------------------------
 # Rendering
 # ---------------------------------------------------------------------------
+
+
+# ---------------------------------------------------------------------------
+# List normalisation (Obsidian/CommonMark → Python-Markdown)
+# ---------------------------------------------------------------------------
+
+_LIST_ITEM_RE = re.compile(r"^([ \t]*)([-*+]|\d+[.)])[ \t]+\S")
+_FENCE_RE = re.compile(r"^[ \t]*(```|~~~)")
+
+
+def normalise_lists(md: str) -> str:
+    """Make lists that render in Obsidian render the same way in Python-Markdown.
+
+    Python-Markdown needs a blank line before a list and four spaces per nesting
+    level; Obsidian (CommonMark) needs neither, so notes often have
+    "Evidence:\n- item" and two-space or tab nesting.
+    """
+    lines = md.split("\n")
+
+    # Nesting unit for this note: the smallest indent of any indented list item.
+    indents = []
+    in_fence = False
+    for line in lines:
+        if _FENCE_RE.match(line):
+            in_fence = not in_fence
+        elif not in_fence:
+            m = _LIST_ITEM_RE.match(line)
+            if m and m.group(1):
+                indents.append(len(m.group(1).expandtabs(4)))
+    unit = min(indents) if indents else 4
+
+    out: list[str] = []
+    in_fence = False
+    in_list = False
+    for line in lines:
+        if _FENCE_RE.match(line):
+            in_fence = not in_fence
+            out.append(line)
+            continue
+        if in_fence:
+            out.append(line)
+            continue
+        m = _LIST_ITEM_RE.match(line)
+        interrupts = not in_list and bool(out) and bool(out[-1].strip())
+        # As in CommonMark, only "1." starts an ordered list inside a paragraph
+        # (so a line beginning "2026. The study" stays text).
+        if m and interrupts and m.group(2)[0].isdigit() and m.group(2)[:-1] != "1":
+            m = None
+        if m:
+            if interrupts:
+                out.append("")  # a list may not interrupt a paragraph in Python-Markdown
+            width = len(m.group(1).expandtabs(4))
+            level = round(width / unit) if width else 0
+            line = " " * (4 * level) + line[len(m.group(1)):]
+            in_list = True
+        elif not line.strip():
+            in_list = False
+        out.append(line)
+    return "\n".join(out)
+
+
+# ---------------------------------------------------------------------------
+# List normalisation (Obsidian/CommonMark → Python-Markdown)
+# ---------------------------------------------------------------------------
+
+_LIST_ITEM_RE = re.compile(r"^([ \t]*)([-*+]|\d+[.)])[ \t]+\S")
+_FENCE_RE = re.compile(r"^[ \t]*(```|~~~)")
+
+
+def normalise_lists(md: str) -> str:
+    """Make lists that render in Obsidian render the same way in Python-Markdown.
+
+    Python-Markdown needs a blank line before a list and four spaces per nesting
+    level; Obsidian (CommonMark) needs neither, so notes often have
+    "Evidence:\n- item" and two-space or tab nesting.
+    """
+    lines = md.split("\n")
+
+    # Nesting unit for this note: the smallest indent of any indented list item.
+    indents = []
+    in_fence = False
+    for line in lines:
+        if _FENCE_RE.match(line):
+            in_fence = not in_fence
+        elif not in_fence:
+            m = _LIST_ITEM_RE.match(line)
+            if m and m.group(1):
+                indents.append(len(m.group(1).expandtabs(4)))
+    unit = min(indents) if indents else 4
+
+    out: list[str] = []
+    in_fence = False
+    in_list = False
+    for line in lines:
+        if _FENCE_RE.match(line):
+            in_fence = not in_fence
+            out.append(line)
+            continue
+        if in_fence:
+            out.append(line)
+            continue
+        m = _LIST_ITEM_RE.match(line)
+        interrupts = not in_list and bool(out) and bool(out[-1].strip())
+        # As in CommonMark, only "1." starts an ordered list inside a paragraph
+        # (so a line beginning "2026. The study" stays text).
+        if m and interrupts and m.group(2)[0].isdigit() and m.group(2)[:-1] != "1":
+            m = None
+        if m:
+            if interrupts:
+                out.append("")  # a list may not interrupt a paragraph in Python-Markdown
+            width = len(m.group(1).expandtabs(4))
+            level = round(width / unit) if width else 0
+            line = " " * (4 * level) + line[len(m.group(1)):]
+            in_list = True
+        elif not line.strip():
+            in_list = False
+        out.append(line)
+    return "\n".join(out)
 
 
 def _load_template() -> jinja2.Template:
@@ -202,6 +333,8 @@ def render_note(
     body = resolve_wikilinks(body, slug_map, base_url)
     body = embed_attachments(body, vault_path, pages_repo, slug)
     body = convert_callouts(body)
+    body = normalise_lists(body)
+    body = normalise_lists(body)
 
     # Convert markdown to HTML
     html_body = markdown.markdown(body, extensions=["extra"])

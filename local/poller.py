@@ -3,19 +3,23 @@ poller.py — Main polling loop for the Obsidian Telegram Resource Bridge.
 
 Flow:
   1. Acquire lock (exit immediately if another instance is running)
-  2. getUpdates from Telegram (offset = last_offset + 1)
-  3. Handle bot commands (/save, /clear, /help)
+  2. getUpdates from Telegram (offset = last_offset + 1), write each update to
+     local/inbox/pending/, then acknowledge it by advancing last_offset
+  3. Handle bot commands (/save, /clear, /help) and reflection replies
   4. Group remaining messages into per-sender sessions (5-min gap threshold)
   5. Skip sessions whose last message is <SESSION_TIMEOUT_SECONDS old
   6. For ready sessions: process → invoke Claude CLI → send Telegram reply
-  7. Advance offset only past fully processed updates; persist to state.json
+  7. Move handled updates to inbox/done/; failed ones stay pending and are retried
+     (see the Inbox section)
   8. Release lock
 """
 
+import fcntl
 import json
 import logging
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -32,18 +36,22 @@ from media import extract_pdf, extract_text_document, fetch_url, fetch_youtube_t
 from pages import git_commit_and_push, publish_note
 from reflections import (
     check_and_send_reflections,
+    drain_parked_reflections,
     handle_reflect_command,
     match_pending_reflection,
     process_reflection_response,
 )
 from revisit import handle_revisit_command, record_revisit
 from search import collect_vault_tags, search_vault
+from tts import audio_duration, spoken_script, synthesize, to_telegram_voice
 
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s %(levelname)s %(name)s: %(message)s",
 )
 logger = logging.getLogger(__name__)
+# Telegram requests carry the bot token in the URL.
+logging.getLogger("httpx").setLevel(logging.WARNING)
 
 # ---------------------------------------------------------------------------
 # Paths
@@ -65,46 +73,6 @@ _TODO_RE = re.compile(
 )
 
 # ---------------------------------------------------------------------------
-# Lock
-# ---------------------------------------------------------------------------
-
-
-def _pid_alive(pid: int) -> bool:
-    if pid <= 0:
-        return False
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True  # exists but owned by another user
-    return True
-
-
-def acquire_lock() -> bool:
-    """Take the single-instance lock, reclaiming it if the holder is dead.
-
-    The lock records the holder's PID so an unclean exit (e.g. SIGKILL on
-    shutdown) cannot leave a stale lock that blocks every future start.
-    """
-    if LOCK_FILE.exists():
-        try:
-            holder = int(LOCK_FILE.read_text().strip() or "0")
-        except (ValueError, OSError):
-            holder = 0
-        if _pid_alive(holder):
-            logger.info("Lock held by running PID %d — exiting.", holder)
-            return False
-        logger.warning("Reclaiming stale lock (PID %s not running).", holder or "unknown")
-    LOCK_FILE.write_text(str(os.getpid()))
-    return True
-
-
-def release_lock() -> None:
-    LOCK_FILE.unlink(missing_ok=True)
-
-
-# ---------------------------------------------------------------------------
 # State
 # ---------------------------------------------------------------------------
 
@@ -116,7 +84,10 @@ def load_state() -> dict:
 
 
 def save_state(state: dict) -> None:
-    STATE_FILE.write_text(json.dumps(state, indent=2))
+    # Write then rename, so a full disk cannot leave an empty state file.
+    tmp = STATE_FILE.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(state, indent=2))
+    tmp.replace(STATE_FILE)
 
 
 # ---------------------------------------------------------------------------
@@ -142,6 +113,52 @@ def tg_post(method: str, **params) -> dict:
     return data["result"]
 
 
+def send_voice(chat_id: int, ogg_path: Path, reply_to_message_id: int | None = None) -> dict:
+    """Send an OGG/Opus file as a Telegram voice message."""
+    seconds = audio_duration(ogg_path)
+    with ogg_path.open("rb") as handle:
+        data = {"chat_id": str(chat_id)}
+        if seconds:
+            # Without this Telegram shows the player as 0:00 until it is played.
+            data["duration"] = str(int(seconds))
+        if reply_to_message_id:
+            data["reply_to_message_id"] = str(reply_to_message_id)
+        r = httpx.post(
+            f"{TELEGRAM_API}/sendVoice",
+            data=data,
+            files={"voice": (ogg_path.name, handle, "audio/ogg")},
+            timeout=120,
+        )
+    r.raise_for_status()
+    payload = r.json()
+    if not payload.get("ok"):
+        raise RuntimeError(f"Telegram error: {payload}")
+    return payload["result"]
+
+
+def narrate_note(note_path: Path, vault_path: Path, note_title: str) -> Path | None:
+    """Speak a saved note, embed the audio under its title, return the MP3 path."""
+    text = spoken_script(note_path.read_text(), invoke_claude, str(vault_path))
+    if not text:
+        return None
+
+    audio_path = vault_path / "Attachments" / f"{note_title}.mp3"
+    if synthesize(text, audio_path) is None:
+        return None
+
+    content = note_path.read_text()
+    embed = f"![[Attachments/{audio_path.name}]]"
+    lines = content.split("\n")
+    for index, line in enumerate(lines):
+        if line.startswith("# "):
+            lines.insert(index + 1, f"\n{embed}")
+            note_path.write_text("\n".join(lines))
+            break
+    else:
+        note_path.write_text(f"{content.rstrip()}\n\n{embed}\n")
+    return audio_path
+
+
 def send_message(chat_id: int, text: str, reply_to_message_id: int | None = None) -> dict:
     params = {"chat_id": chat_id, "text": text}
     if reply_to_message_id:
@@ -154,6 +171,142 @@ def get_updates(offset: int) -> list[dict]:
     if offset > 0:
         params["offset"] = offset
     return tg_get("getUpdates", **params)
+
+
+# ---------------------------------------------------------------------------
+# Inbox: every received update is written to disk before Telegram is
+# acknowledged, so nothing is lost when processing fails.
+#   pending/ — not yet handled (new, waiting for the session timeout, or failed)
+#   done/    — handled; kept DONE_RETENTION_SECONDS for manual recovery
+#   failed/  — still failing after GIVE_UP_SECONDS; sent back to the user
+# ---------------------------------------------------------------------------
+INBOX_DIR = BASE_DIR / "local" / "inbox"
+PENDING_DIR = INBOX_DIR / "pending"
+DONE_DIR = INBOX_DIR / "done"
+FAILED_DIR = INBOX_DIR / "failed"
+RETRY_SECONDS = 900
+GIVE_UP_SECONDS = 48 * 3600
+DONE_RETENTION_SECONDS = 7 * 86400
+FAILED_RETENTION_SECONDS = 30 * 86400
+
+
+def _inbox_file(directory: Path, update_id: int) -> Path:
+    return directory / f"{update_id}.json"
+
+
+def _write_json(path: Path, data: dict) -> None:
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, indent=2))
+    tmp.replace(path)
+
+
+def spool_updates(updates: list[dict]) -> None:
+    """Write each received update to the inbox (idempotent)."""
+    PENDING_DIR.mkdir(parents=True, exist_ok=True)
+    for upd in updates:
+        uid = upd["update_id"]
+        if any(_inbox_file(d, uid).exists() for d in (PENDING_DIR, DONE_DIR, FAILED_DIR)):
+            continue
+        _write_json(_inbox_file(PENDING_DIR, uid), {"update": upd, "received_at": time.time(), "attempts": 0})
+
+
+def load_pending() -> list[dict]:
+    """Inbox records still to be handled, oldest first."""
+    records = []
+    for path in PENDING_DIR.glob("*.json"):
+        try:
+            records.append(json.loads(path.read_text()))
+        except (OSError, ValueError):
+            logger.exception("Unreadable inbox file %s — left in place", path)
+    return sorted(records, key=lambda r: r["update"]["update_id"])
+
+
+def _move(update_ids, directory: Path) -> None:
+    directory.mkdir(parents=True, exist_ok=True)
+    for uid in update_ids:
+        src = _inbox_file(PENDING_DIR, uid)
+        if src.exists():
+            dst = _inbox_file(directory, uid)
+            src.replace(dst)
+            os.utime(dst)  # retention counts from when it was settled
+
+
+def mark_done(update_ids) -> None:
+    _move(update_ids, DONE_DIR)
+
+
+def report_failure(updates: list[dict], exc: Exception) -> None:
+    """Count a failed attempt; tell the user the first time only."""
+    first = False
+    for upd in updates:
+        path = _inbox_file(PENDING_DIR, upd["update_id"])
+        if not path.exists():
+            continue
+        record = json.loads(path.read_text())
+        record["attempts"] = record.get("attempts", 0) + 1
+        record.setdefault("first_failed_at", time.time())
+        record["last_failed_at"] = time.time()
+        record["last_error"] = str(exc)[:500]
+        first = first or record["attempts"] == 1
+        _write_json(path, record)
+    if not first:
+        return
+    msg = updates[0].get("message") or updates[0].get("edited_message") or {}
+    chat_id = msg.get("chat", {}).get("id")
+    if chat_id:
+        try:
+            send_message(
+                chat_id,
+                f"Could not process this yet: {exc}\n\nIt is saved and will be retried "
+                f"automatically every {RETRY_SECONDS // 60} min for up to {GIVE_UP_SECONDS // 3600}h.",
+                reply_to_message_id=msg.get("message_id"),
+            )
+        except Exception:
+            logger.exception("Could not send the failure notice")
+
+
+def _retry_due(record: dict, now: float) -> bool:
+    return now - record.get("last_failed_at", 0) >= RETRY_SECONDS
+
+
+def give_up_stale(records: list[dict], now: float) -> list[dict]:
+    """Return records still worth trying; send long-failing ones back to the user."""
+    keep = []
+    for record in records:
+        if now - record.get("first_failed_at", now) < GIVE_UP_SECONDS:
+            keep.append(record)
+            continue
+        upd = record["update"]
+        msg = upd.get("message") or upd.get("edited_message") or {}
+        chat_id = msg.get("chat", {}).get("id")
+        logger.warning("Giving up on update %s after %d attempts", upd["update_id"], record.get("attempts", 0))
+        try:
+            if chat_id and msg.get("message_id"):
+                tg_post("copyMessage", chat_id=chat_id, from_chat_id=chat_id, message_id=msg["message_id"])
+                send_message(
+                    chat_id,
+                    f"Gave up processing the message above after {GIVE_UP_SECONDS // 3600}h "
+                    f"(last error: {record.get('last_error', 'unknown')}). Please resend it when fixed. "
+                    f"A copy is kept in {FAILED_DIR}.",
+                )
+        except Exception:
+            logger.exception("Could not return update %s — will try again next poll", upd["update_id"])
+            keep.append(record)
+            continue
+        _move([upd["update_id"]], FAILED_DIR)
+    return keep
+
+
+def prune_inbox(now: float) -> None:
+    for directory, max_age in ((DONE_DIR, DONE_RETENTION_SECONDS), (FAILED_DIR, FAILED_RETENTION_SECONDS)):
+        if not directory.exists():
+            continue
+        for path in directory.glob("*.json"):
+            try:
+                if now - path.stat().st_mtime > max_age:
+                    path.unlink()
+            except OSError:
+                logger.exception("Could not prune %s", path)
 
 
 # ---------------------------------------------------------------------------
@@ -299,126 +452,159 @@ def handle_commands(
     cleared_chat_ids: set[int],
     save_update_ids: set[int],
     state: dict | None = None,
+    failed_update_ids: set[int] | None = None,
 ) -> list[dict]:
     """
     Process bot commands. Returns remaining (non-command) updates.
     Modifies force_ready_chat_ids, cleared_chat_ids, and save_update_ids in place.
     save_update_ids collects update_ids of /save commands so they can be used
-    as session split points.
+    as session split points. Updates whose handling raised are added to
+    failed_update_ids and stay in the inbox for a later retry.
     """
     if state is None:
         state = {}
+    if failed_update_ids is None:
+        failed_update_ids = set()
     remaining = []
     for upd in updates:
-        msg = upd.get("message") or upd.get("edited_message")
-        if not msg:
-            remaining.append(upd)
-            continue
-
-        text = msg.get("text", "")
-        chat_id = msg["chat"]["id"]
-        sender_id = msg.get("from", {}).get("id")
-
-        if sender_id != settings.telegram_allowed_user_id:
-            continue  # silently drop
-
-        # Check for reflection reply (reply-to a pending reflection prompt)
-        reply_to = msg.get("reply_to_message", {})
-        reply_msg_id = reply_to.get("message_id")
-        if reply_msg_id:
-            pending = match_pending_reflection(state, reply_msg_id)
-            if pending:
-                # Transcribe voice if needed, then process as reflection
-                user_text = text
-                if msg.get("voice"):
-                    try:
-                        user_text = transcribe_voice(msg["voice"]["file_id"])
-                    except Exception as exc:
-                        logger.exception("Voice transcription failed for reflection reply")
-                        send_message(chat_id, f"Could not transcribe voice: {exc}")
-                        continue
-                if user_text:
-                    try:
-                        process_reflection_response(
-                            pending, user_text, chat_id,
-                            str(settings.obsidian_vault_path),
-                            invoke_claude, send_message, state,
-                        )
-                        # Record revisit if this was a revisit reflection
-                        revisit_filename = pending.get("revisit_note_filename")
-                        if revisit_filename:
-                            record_revisit(state, revisit_filename)
-                    except Exception:
-                        logger.exception("Reflection response processing failed")
-                        send_message(chat_id, "Failed to process reflection response.")
-                continue
-
-        if text.startswith("/save"):
-            force_ready_chat_ids.add(chat_id)
-            save_update_ids.add(upd["update_id"])
-            send_message(chat_id, "Processing current session immediately...")
-        elif text.startswith("/clear"):
-            cleared_chat_ids.add(chat_id)
-            send_message(chat_id, "Session cleared. Start a new message to begin a fresh session.")
-        elif text.startswith("/find"):
-            query = text[len("/find"):].strip()
-            if not query:
-                send_message(chat_id, "Usage: /find <query>\nExample: /find reproducibility")
-            else:
-                try:
-                    results = search_vault(query, str(settings.obsidian_vault_path), top_k=5)
-                    if not results:
-                        send_message(chat_id, f'No results for "{query}". Is Smart Connections configured?')
-                    else:
-                        lines = [f'Found {len(results)} notes matching "{query}":\n']
-                        for i, r in enumerate(results, 1):
-                            lines.append(f"{i}. [[{r['title']}]] ({r['score']:.2f})")
-                        send_message(chat_id, "\n".join(lines))
-                except Exception as exc:
-                    logger.exception("Search failed for query: %s", query)
-                    send_message(chat_id, f"Search error: {exc}")
-        elif text.startswith("/ask"):
-            query = text[len("/ask"):].strip()
-            if not query:
-                send_message(chat_id, "Usage: /ask <question>\nExample: /ask What do I know about spaced repetition?")
-            else:
-                handle_ask_command(query, chat_id, upd["update_id"])
-        elif text.startswith("/revisit"):
-            state.update(
-                handle_revisit_command(text, chat_id, state, send_message, invoke_claude)
-            )
-        elif text.startswith("/reflect"):
-            state.update(
-                handle_reflect_command(text, chat_id, state, send_message, invoke_claude)
-            )
-        elif text.startswith("/help"):
-            send_message(
-                chat_id,
-                "Commands:\n"
-                "/save — process current session immediately\n"
-                "/clear — discard current session\n"
-                "/find <query> — search vault notes by semantic similarity\n"
-                "/ask <question> — ask a question across your vault notes\n"
-                "/revisit [topic] — revisit a saved note with guided reflection\n"
-                "/reflect — manage reflection chains (list, trigger, pause, ...)\n"
-                "/help — show this message\n\n"
-                "Send a URL, voice note, image, or PDF to save a resource to your Obsidian vault.\n"
-                "Start a message with 'todo: ' to add a task directly to your todo inbox.\n"
-                "Send a photo with caption starting 'todo' to extract tasks from the image.",
-            )
-        elif text.lower().startswith("todo:"):
-            task_text = text[5:].strip()
-            if task_text:
-                process_todo_message(task_text, chat_id)
-            else:
-                send_message(chat_id, "Usage: todo: <task description>")
-        elif msg.get("photo") and msg.get("caption", "").lower().startswith("todo"):
-            best = max(msg["photo"], key=lambda p: p.get("file_size", 0))
-            process_image_todo(best["file_id"], upd["update_id"], chat_id)
-        else:
-            remaining.append(upd)
-
+        try:
+            if _handle_update(upd, force_ready_chat_ids, cleared_chat_ids, save_update_ids, state):
+                remaining.append(upd)
+        except Exception as exc:
+            logger.exception("Handling update %s failed — kept in inbox for retry", upd.get("update_id"))
+            failed_update_ids.add(upd["update_id"])
+            report_failure([upd], exc)
     return remaining
+
+
+def _handle_update(
+    upd: dict,
+    force_ready_chat_ids: set[int],
+    cleared_chat_ids: set[int],
+    save_update_ids: set[int],
+    state: dict,
+) -> bool:
+    """Handle one update if it is a command or reflection reply. True = not a command."""
+    msg = upd.get("message") or upd.get("edited_message")
+    if not msg:
+        return True
+
+    text = msg.get("text", "")
+    chat_id = msg["chat"]["id"]
+    sender_id = msg.get("from", {}).get("id")
+
+    if sender_id != settings.telegram_allowed_user_id:
+        return False  # silently drop
+
+    # Check for reflection reply (reply-to a pending reflection prompt)
+    reply_to = msg.get("reply_to_message", {})
+    reply_msg_id = reply_to.get("message_id")
+    pending_ids = {
+        data.get("message_id"): chain_id
+        for chain_id, data in state.get("pending_reflections", {}).items()
+    }
+    logger.info(
+        "Incoming update %s: message_id=%s voice=%s reply_to=%s pending_prompt_ids=%s",
+        upd.get("update_id"),
+        msg.get("message_id"),
+        bool(msg.get("voice")),
+        reply_msg_id,
+        pending_ids,
+    )
+    if reply_msg_id:
+        pending = match_pending_reflection(state, reply_msg_id, chat_id=chat_id)
+    else:
+        pending = None
+
+    if pending:
+        # Transcribe voice if needed, then process as reflection
+        user_text = text
+        if msg.get("voice"):
+            # A failure here propagates: the reply stays in the inbox and is retried.
+            user_text = transcribe_voice(msg["voice"]["file_id"])
+        if user_text:
+            try:
+                process_reflection_response(
+                    pending, user_text, chat_id,
+                    str(settings.obsidian_vault_path),
+                    invoke_claude, send_message, state,
+                )
+                # Record revisit if this was a revisit reflection
+                revisit_filename = pending.get("revisit_note_filename")
+                if revisit_filename:
+                    record_revisit(state, revisit_filename)
+                # Persist now: a parked reply must survive a later failure
+                # in this same cycle, which would skip the end-of-poll save.
+                save_state(state)
+            except Exception as exc:
+                raise RuntimeError(f"Reflection response processing failed: {exc}") from exc
+        return False
+
+    if text.startswith("/save"):
+        force_ready_chat_ids.add(chat_id)
+        save_update_ids.add(upd["update_id"])
+        send_message(chat_id, "Processing current session immediately...")
+    elif text.startswith("/clear"):
+        cleared_chat_ids.add(chat_id)
+        send_message(chat_id, "Session cleared. Start a new message to begin a fresh session.")
+    elif text.startswith("/find"):
+        query = text[len("/find"):].strip()
+        if not query:
+            send_message(chat_id, "Usage: /find <query>\nExample: /find reproducibility")
+        else:
+            try:
+                results = search_vault(query, str(settings.obsidian_vault_path), top_k=5)
+                if not results:
+                    send_message(chat_id, f'No results for "{query}". Is Smart Connections configured?')
+                else:
+                    lines = [f'Found {len(results)} notes matching "{query}":\n']
+                    for i, r in enumerate(results, 1):
+                        lines.append(f"{i}. [[{r['title']}]] ({r['score']:.2f})")
+                    send_message(chat_id, "\n".join(lines))
+            except Exception as exc:
+                logger.exception("Search failed for query: %s", query)
+                send_message(chat_id, f"Search error: {exc}")
+    elif text.startswith("/ask"):
+        query = text[len("/ask"):].strip()
+        if not query:
+            send_message(chat_id, "Usage: /ask <question>\nExample: /ask What do I know about spaced repetition?")
+        else:
+            handle_ask_command(query, chat_id, upd["update_id"])
+    elif text.startswith("/revisit"):
+        state.update(
+            handle_revisit_command(text, chat_id, state, send_message, invoke_claude)
+        )
+    elif text.startswith("/reflect"):
+        state.update(
+            handle_reflect_command(text, chat_id, state, send_message, invoke_claude)
+        )
+    elif text.startswith("/help"):
+        send_message(
+            chat_id,
+            "Commands:\n"
+            "/save — process current session immediately\n"
+            "/clear — discard current session\n"
+            "/find <query> — search vault notes by semantic similarity\n"
+            "/ask <question> — ask a question across your vault notes\n"
+            "/revisit [topic] — revisit a saved note with guided reflection\n"
+            "/reflect — manage reflection chains (list, trigger, pause, ...)\n"
+            "/help — show this message\n\n"
+            "Send a URL, voice note, image, or PDF to save a resource to your Obsidian vault.\n"
+            "Start a message with 'todo: ' to add a task directly to your todo inbox.\n"
+            "Send a photo with caption starting 'todo' to extract tasks from the image.",
+        )
+    elif text.lower().startswith("todo:"):
+        task_text = text[5:].strip()
+        if task_text:
+            process_todo_message(task_text, chat_id)
+        else:
+            send_message(chat_id, "Usage: todo: <task description>")
+    elif msg.get("photo") and msg.get("caption", "").lower().startswith("todo"):
+        best = max(msg["photo"], key=lambda p: p.get("file_size", 0))
+        process_image_todo(best["file_id"], upd["update_id"], chat_id)
+    else:
+        return True
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -538,7 +724,9 @@ def handle_ask_command(query: str, chat_id: int, update_id: int) -> None:
 # ---------------------------------------------------------------------------
 
 
-def build_prompt(session: list[dict], resource_folder: str, vault_path: str) -> tuple[str, list[str], list[tuple[str, str]]]:
+def build_prompt(
+    session: list[dict], resource_folder: str, vault_path: str
+) -> tuple[str, list[str], list[tuple[str, bytes]], list[str], bool]:
     template = PROMPT_TEMPLATE.read_text()
 
     now = datetime.now(timezone.utc)
@@ -593,7 +781,10 @@ def build_prompt(session: list[dict], resource_folder: str, vault_path: str) -> 
             if mime == "application/pdf":
                 logger.info("Extracting PDF text...")
                 text, pdf_bytes = extract_pdf(doc["file_id"])
-                pdf_texts.append(text)
+                if text.strip():
+                    pdf_texts.append(text)
+                else:
+                    logger.warning("PDF attachment contained no readable text")
                 pending_attachments.append((".pdf", pdf_bytes))
                 source_url_or_type = "pdf"
             else:
@@ -605,9 +796,13 @@ def build_prompt(session: list[dict], resource_folder: str, vault_path: str) -> 
                     name_path = Path(original_name)
                     ext = name_path.suffix if name_path.suffix not in ("", ".") else ".md"
                     logger.info("Extracted text from %s (%d chars)", original_name, len(text))
-                    pending_attachments.append((ext, text.encode("utf-8")))
-                    content_parts.append(f"--- Content of {original_name} ---\n{text}")
-                    source_url_or_type = f"document:{original_name}"
+                    if text.strip():
+                        pending_attachments.append((ext, text.encode("utf-8")))
+                        content_parts.append(f"--- Content of {original_name} ---\n{text}")
+                        source_url_or_type = f"document:{original_name}"
+                    else:
+                        logger.warning("Document %s contained no readable text", original_name)
+                        unsupported_docs.append(original_name)
                 else:
                     logger.warning("Unsupported document: %s (mime: %s)", original_name, mime)
                     unsupported_docs.append(original_name)
@@ -641,10 +836,16 @@ def build_prompt(session: list[dict], resource_folder: str, vault_path: str) -> 
             failed_urls.append(url)
             source_url_or_type = url
         else:
-            content_parts.append(fetched)
-            source_url_or_type = url
-            # Save fetched page as a markdown attachment
-            pending_attachments.append((".md", fetched.encode("utf-8")))
+            if fetched and fetched.strip():
+                content_parts.append(fetched)
+                source_url_or_type = url
+                # Save fetched page as a markdown attachment
+                pending_attachments.append((".md", fetched.encode("utf-8")))
+            else:
+                logger.warning("URL fetch returned no content for %s", url)
+                fetch_failed = True
+                failed_urls.append(url)
+                source_url_or_type = url
 
     # Add PDF texts
     content_parts.extend(pdf_texts)
@@ -729,8 +930,11 @@ def build_prompt(session: list[dict], resource_folder: str, vault_path: str) -> 
         .replace("{existing_tags}", existing_tags_block)
     )
 
-    has_saveable_content = bool(urls or pdf_texts or image_paths or plain_texts or voice_texts)
-    return filled, unsupported_docs, pending_attachments, voice_todo_texts, has_saveable_content
+    # Voice notes and plain text are context for a resource, not evidence that
+    # a resource was retrieved. Requiring actual source content here prevents
+    # context-only prompts from becoming fabricated "resource" notes.
+    has_source_content = bool(content_parts or pdf_texts or image_paths)
+    return filled, unsupported_docs, pending_attachments, voice_todo_texts, has_source_content
 
 
 # ---------------------------------------------------------------------------
@@ -767,8 +971,14 @@ def invoke_claude(
                 env=env,
             )
         if result.returncode != 0:
-            logger.error("Claude stderr: %s", result.stderr[:1000])
-            raise RuntimeError(f"Claude exited with code {result.returncode}")
+            # Auth failures ("OAuth session expired...") are printed on stdout,
+            # so log both streams or the cause is invisible.
+            logger.error(
+                "Claude failed (exit %d). stderr: %s | stdout: %s",
+                result.returncode, result.stderr[:1000], result.stdout[:1000],
+            )
+            detail = (result.stderr.strip() or result.stdout.strip() or "no output")
+            raise RuntimeError(f"Claude exited with code {result.returncode}: {detail[:200]}")
         return result.stdout
     finally:
         tmp_path.unlink(missing_ok=True)
@@ -779,6 +989,49 @@ def parse_saved_filename(stdout: str) -> str | None:
         if line.startswith("SAVED:"):
             return line.split(":", 1)[1].strip()
     return None
+
+
+_PLACEHOLDER_TITLE_RE = re.compile(
+    r"\b(?:untitled|no content retrieved|content unavailable|no source retrieved)\b",
+    re.IGNORECASE,
+)
+_PLACEHOLDER_MARKERS = (
+    "no content was available for this resource",
+    "no attachment content was available to summarise",
+    "key points are entirely missing",
+    "surrounding context only",
+)
+
+
+def placeholder_note_reason(note_path: Path) -> str | None:
+    """Return a reason if Claude produced a known no-source placeholder note."""
+    try:
+        content = note_path.read_text(errors="ignore")
+    except OSError as exc:
+        logger.warning("Could not validate generated note %s: %s", note_path, exc)
+        return None
+
+    title_match = re.search(r"^#\s+(.+)$", content, re.MULTILINE)
+    title = title_match.group(1).strip() if title_match else note_path.stem
+    if _PLACEHOLDER_TITLE_RE.search(title):
+        return f"placeholder title: {title}"
+
+    lower = content.lower()
+    hits = [marker for marker in _PLACEHOLDER_MARKERS if marker in lower]
+    if len(hits) >= 2:
+        return "no-source placeholder markers: " + ", ".join(hits)
+    return None
+
+
+def quarantine_rejected_note(note_path: Path, vault_path: Path) -> Path:
+    """Move a rejected generated note to an ignored, recoverable vault trash folder."""
+    rejected_dir = vault_path / ".trash" / "bridge-rejected"
+    rejected_dir.mkdir(parents=True, exist_ok=True)
+    destination = rejected_dir / note_path.name
+    if destination.exists():
+        destination = rejected_dir / f"{note_path.stem}-{int(time.time())}{note_path.suffix}"
+    shutil.move(str(note_path), str(destination))
+    return destination
 
 
 # ---------------------------------------------------------------------------
@@ -799,7 +1052,7 @@ def process_session(session: list[dict]) -> None:
     logger.info("Processing session %s (%d messages)", session_id, len(session))
 
     try:
-        prompt, unsupported_docs, pending_attachments, todo_texts, has_saveable_content = build_prompt(
+        prompt, unsupported_docs, pending_attachments, todo_texts, has_source_content = build_prompt(
             session, resource_folder, vault_path
         )
 
@@ -811,8 +1064,15 @@ def process_session(session: list[dict]) -> None:
             names = ", ".join(unsupported_docs)
             send_message(chat_id, f"Skipped unsupported file(s): {names}")
 
-        # Nothing left to summarise — all content was voice todos
-        if not has_saveable_content:
+        # Do not ask the LLM to invent a resource when the session contained
+        # only context (e.g. a voice prompt) or failed/unreadable sources.
+        if not has_source_content:
+            if not unsupported_docs and not todo_texts:
+                logger.warning("No readable source content for session %s — skipping note", session_id)
+                send_message(
+                    chat_id,
+                    "Nothing saved: no readable resource content was received or retrieved.",
+                )
             return
 
         stdout = invoke_claude(prompt, session_id, vault_path)
@@ -831,6 +1091,28 @@ def process_session(session: list[dict]) -> None:
             return
 
         note_title = Path(filename).stem
+        note_path_for_reply = Path(vault_path) / resource_folder / Path(filename).name
+
+        # Defense in depth: even if the model ignores the prompt, never publish
+        # a note that is clearly a no-source placeholder.
+        if note_path_for_reply.exists():
+            rejection_reason = placeholder_note_reason(note_path_for_reply)
+            if rejection_reason:
+                try:
+                    rejected_path = quarantine_rejected_note(note_path_for_reply, Path(vault_path))
+                    logger.warning(
+                        "Rejected placeholder note %s (%s); moved to %s",
+                        note_title,
+                        rejection_reason,
+                        rejected_path,
+                    )
+                except OSError:
+                    logger.exception("Could not quarantine rejected note %s", note_path_for_reply)
+                send_message(
+                    chat_id,
+                    "Nothing saved: the generated note contained no usable source content.",
+                )
+                return
 
         # Save pending attachments with the note title
         attachments_dir = Path(vault_path) / "Attachments"
@@ -862,8 +1144,16 @@ def process_session(session: list[dict]) -> None:
         related_count = stdout.count("[[") - stdout.count("[[Note Title]]")
         related_count = max(0, related_count)
 
+        # Read the note aloud and embed the audio under its title, before the
+        # Pages publish so the rendered page carries the same player.
+        spoken_path = None
+        if note_path_for_reply.exists():
+            try:
+                spoken_path = narrate_note(note_path_for_reply, Path(vault_path), note_title)
+            except Exception:
+                logger.exception("Speech synthesis failed for %s — continuing", note_title)
+
         # Publish to GitHub Pages (if configured)
-        note_path_for_reply = Path(vault_path) / resource_folder / Path(filename).name
         pages_url = None
         if settings.pages_repo_path and settings.pages_base_url:
             try:
@@ -899,7 +1189,7 @@ def process_session(session: list[dict]) -> None:
                 preview_lines = []
                 for line in note_body.split("\n"):
                     line = line.strip()
-                    if not line or line.startswith("#") or line.startswith(">") or line.startswith("---"):
+                    if not line or line.startswith(("#", ">", "---", "![[")):
                         continue
                     preview_lines.append(line)
                     if len(preview_lines) >= 3:
@@ -925,18 +1215,22 @@ def process_session(session: list[dict]) -> None:
                     note_body = note_body[:max_body] + "…"
                 reply += f"\n\n{note_body}"
 
-        send_message(chat_id, reply)
+        confirmation = send_message(chat_id, reply)
+
+        if spoken_path and spoken_path.exists():
+            try:
+                voice_path = to_telegram_voice(spoken_path)
+                if voice_path:
+                    send_voice(chat_id, voice_path, confirmation.get("message_id"))
+                    voice_path.unlink(missing_ok=True)
+            except Exception:
+                logger.exception("Could not send the voice note for %s", note_title)
+
         logger.info("Session %s → %s", session_id, filename)
 
     except Exception as exc:
         logger.exception("Failed to process session %s", session_id)
-        if chat_id:
-            exc_str = str(exc)
-            # Transcription errors happen before any note is saved — use a more accurate prefix
-            if exc_str.startswith(("Could not download voice note", "Whisper transcription failed")):
-                send_message(chat_id, f"Voice note error: {exc_str}")
-            else:
-                send_message(chat_id, f"Error saving note: {exc_str}")
+        # The caller tells the user (once) and keeps the session in the inbox for retry.
         # Only backoff on quota/rate-limit or Claude failures — not transient network errors
         exc_str = str(exc).lower()
         is_quota = any(kw in exc_str for kw in ("quota", "rate", "limit", "429", "overloaded", "capacity"))
@@ -975,6 +1269,15 @@ def run_poll() -> None:
         logger.info("In backoff period (%d seconds remaining). Skipping poll.", remaining)
         return
 
+    # Retry replies parked while Claude was unreachable
+    try:
+        state = drain_parked_reflections(
+            state, str(settings.obsidian_vault_path), invoke_claude, send_message,
+        )
+        save_state(state)
+    except Exception:
+        logger.exception("Parked-reflection retry failed — continuing with normal poll")
+
     # Check and send due reflection prompts
     try:
         chat_id_for_reflections = settings.telegram_allowed_user_id
@@ -986,26 +1289,41 @@ def run_poll() -> None:
     logger.info("Polling with offset=%s", last_offset + 1)
     updates = get_updates(last_offset + 1)
 
-    if not updates:
+    # Save to the inbox, then acknowledge: from here on the local copy is authoritative.
+    if updates:
+        spool_updates(updates)
+        state["last_offset"] = max(last_offset, max(upd["update_id"] for upd in updates))
+        save_state(state)
+
+    now = time.time()
+    prune_inbox(now)
+    records = give_up_stale(load_pending(), now)
+    # Failed updates wait RETRY_SECONDS between attempts.
+    records = [r for r in records if _retry_due(r, now)]
+    if not records:
         logger.info("No new updates.")
         return
+    pending = [r["update"] for r in records]
+    previously_failed = {r["update"]["update_id"] for r in records if r.get("attempts")}
 
     force_ready_chat_ids: set[int] = set()
     cleared_chat_ids: set[int] = set()
     save_update_ids: set[int] = set()
+    failed_update_ids: set[int] = set()
 
     # Handle commands first; get back non-command updates
-    remaining = handle_commands(updates, force_ready_chat_ids, cleared_chat_ids, save_update_ids, state=state)
-
-    # Advance offset past all command updates (they're fully handled)
-    command_update_ids = {
-        upd["update_id"] for upd in updates if upd not in remaining
-    }
-    if command_update_ids:
-        last_offset = max(last_offset, max(command_update_ids))
+    remaining = handle_commands(
+        pending, force_ready_chat_ids, cleared_chat_ids, save_update_ids,
+        state=state, failed_update_ids=failed_update_ids,
+    )
+    remaining_ids = {upd["update_id"] for upd in remaining}
+    mark_done({upd["update_id"] for upd in pending} - remaining_ids - failed_update_ids)
+    save_state(state)
 
     sessions = group_into_sessions(remaining, split_after_update_ids=save_update_ids)
     logger.info("Grouped %d updates into %d session(s)", len(remaining), len(sessions))
+    # Updates group_into_sessions ignores (other senders, non-message updates) are done.
+    mark_done(remaining_ids - {upd["update_id"] for s in sessions for upd in s})
 
     for session in sessions:
         chat_id = (
@@ -1013,11 +1331,12 @@ def run_poll() -> None:
             .get("chat", {})
             .get("id")
         )
+        session_ids = [upd["update_id"] for upd in session]
 
-        # Drop cleared sessions
-        if chat_id in cleared_chat_ids:
+        # Drop cleared sessions (but never one that already failed: /clear means "this draft")
+        if chat_id in cleared_chat_ids and not previously_failed.intersection(session_ids):
             logger.info("Discarding cleared session for chat %s", chat_id)
-            last_offset = max(last_offset, session_max_update_id(session))
+            mark_done(session_ids)
             continue
 
         # Check if session is ready (timeout elapsed or /save issued)
@@ -1029,15 +1348,20 @@ def run_poll() -> None:
                 int(age),
                 settings.session_timeout_seconds,
             )
-            continue  # do NOT advance offset past these updates
+            continue  # stays in the inbox until ready
 
-        process_session(session)
-        last_offset = max(last_offset, session_max_update_id(session))
+        try:
+            process_session(session)
+        except Exception as exc:
+            # process_session has logged it and set any backoff; keep it for retry.
+            report_failure(session, exc)
+            raise
+        mark_done(session_ids)
 
-    state["last_offset"] = last_offset
+    state = load_state()  # process_session may have saved state itself
     state["backoff_until"] = 0
     save_state(state)
-    logger.info("State saved with last_offset=%s", last_offset)
+    logger.info("Poll cycle done (last_offset=%s)", state.get("last_offset"))
 
 
 POLL_INTERVAL_SECONDS = 120
@@ -1057,11 +1381,16 @@ def main() -> None:
     # repeatedly spawning new processes — which can silently stop after long
     # uptime / heavy sleep cycling, even though the agent is still "loaded".
     once = "--once" in sys.argv
-    if not acquire_lock():
-        sys.exit(0)
-    signal.signal(signal.SIGTERM, _handle_signal)
-    signal.signal(signal.SIGINT, _handle_signal)
-    try:
+    # Keep this file in place so every instance locks the same inode.
+    with LOCK_FILE.open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            logger.info("Another poller holds the lock — exiting.")
+            return
+
+        signal.signal(signal.SIGTERM, _handle_signal)
+        signal.signal(signal.SIGINT, _handle_signal)
         if once:
             run_poll()
             return
@@ -1076,9 +1405,7 @@ def main() -> None:
                 if _shutdown:
                     break
                 time.sleep(1)
-    finally:
-        release_lock()
-        logger.info("Poll loop stopped; lock released.")
+    logger.info("Poll loop stopped; lock released.")
 
 
 if __name__ == "__main__":

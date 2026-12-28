@@ -21,8 +21,9 @@ local/poller.py
   5. Finds semantically related notes via the headless vault index (bge-micro-v2)
   6. Pipes prompt to Claude CLI → structured Markdown note
   7. Saves to Obsidian vault with frontmatter, tags, and [[wikilinks]]
-  8. Optionally renders to GitHub Pages for mobile reading
-  9. Replies on Telegram with confirmation + related note count
+  8. Reads the note aloud and embeds the audio under its title
+  9. Optionally renders to GitHub Pages for mobile reading
+ 10. Replies on Telegram with confirmation, related note count, and the audio
 ```
 
 ---
@@ -44,6 +45,49 @@ Send content to Telegram and get a structured Obsidian note:
 | **Combinations** | URL + voice note = summary + personal context |
 
 Every note automatically includes semantically related notes from the vault as [[wikilinks]].
+
+### Spoken Notes
+
+Every saved note is read aloud. Claude first rewrites its takeaways and summary
+as a script for the ear (`prompts/spoken_script_prompt.md`): bullet points become
+connected sentences, page-only artefacts like link text and "see below" go, and
+abbreviations are written the way they are said — "G P A I" letter by letter,
+COVID and the REF as words. Reading the note verbatim instead turns a bulleted
+list into a run-on sentence, which is why the rewrite exists. When the Claude
+call fails — hitting a session limit is the usual reason — the note is left
+without audio and the next backfill run fills the gap, rather than keeping a
+permanent recording of the bullets.
+
+The script is synthesised to a mono 32 kbps MP3 in `Attachments/`, embedded
+directly under the note's title so the player sits at the top in Obsidian and on
+the published page, and sent to Telegram as a voice message replying to the
+confirmation.
+
+Fish Audio S2.1 Pro reads the text through OpenRouter's free tier, with Kokoro
+82M in `bm_george` as the paid fallback at about $0.004 per thousand words. Both
+were chosen from a [listening test of seventeen cheap
+voices](https://lukaswallrich.github.io/openclaw_projects/projects/obsidian-voice-listening-test/).
+Set `OPENROUTER_API_KEY` in `.env` to switch it on; without the key, notes are
+saved silently.
+
+Long scripts are split at sentence boundaries into 2,000-character requests, then
+joined and re-encoded. Every response is checked with ffprobe before it is kept:
+these endpoints answer HTTP 200 with error bodies and raw PCM often enough that
+trusting the status code produces silent files.
+
+To narrate notes that were saved before this existed:
+
+```sh
+PATH="$HOME/.local/bin:$PATH" .venv/bin/python local/backfill_audio.py [--limit N] [--dry-run] [--force]
+```
+
+The `PATH` prefix matters: the rewrite shells out to `claude`, which is not on
+the PATH of a non-login shell. `--force` re-narrates notes that already have
+audio, which is what to use after changing the script prompt.
+
+It works newest first, skips notes whose audio already exists, and can be stopped
+and restarted. Its pacing stays inside OpenRouter's free-tier allowance of 20
+requests a minute and 1,000 a day.
 
 ### Bot Commands
 
@@ -110,6 +154,8 @@ claude_knowledge/
 │   ├── poller.py           # Main loop: poll, group sessions, invoke Claude
 │   ├── media.py            # Voice (Whisper), URL (Jina), PDF, image handlers
 │   ├── pages.py            # Render notes to HTML, publish to GitHub Pages
+│   ├── tts.py              # Read a note aloud (Fish Audio, Kokoro fallback)
+│   ├── backfill_audio.py   # One-off: narrate notes saved before tts.py existed
 │   ├── reflections.py      # Scheduled reflection chains (config, send, process)
 │   ├── revisit.py          # Spaced-repetition note revisiting (/revisit command)
 │   ├── search.py           # Semantic search over the headless vault index
@@ -303,7 +349,7 @@ rm ~/Library/LaunchAgents/com.user.obsidian-bridge.plist
 
 **`ModuleNotFoundError`**: Run with `.venv/bin/python local/poller.py` or activate the venv first.
 
-**Lock file stuck after crash**: `rm local/poller.lock`
+**Another poller holds the lock**: Check for a running service or manual poller. The OS releases the lock when that process exits. Leave `local/poller.lock` in place.
 
 **`SAVED:` line missing from Claude output**: The poller handles this gracefully — it sends the LLM response to Telegram and advances the offset. Check `OBSIDIAN_VAULT_PATH` exists and `OBSIDIAN_RESOURCE_FOLDER` subfolder is writable.
 

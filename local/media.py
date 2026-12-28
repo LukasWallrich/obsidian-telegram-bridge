@@ -2,7 +2,7 @@
 media.py — Download and process Telegram media attachments.
 
 Handlers:
-  - Voice (.ogg): download → OpenAI Whisper → transcribed text
+  - Voice (.ogg): download → Cohere Transcribe 2 via OpenRouter → transcribed text
   - URL: Jina Reader fetch → Markdown text (or fetch_failed flag)
   - PDF: download → pdfplumber text extraction
   - Image: download → save to /tmp/bridge_img_{update_id}.jpg → local path
@@ -11,15 +11,18 @@ Handlers:
 """
 
 import hashlib
+import email
+import email.policy
+import json
 import logging
 import re
 import tempfile
 import time
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import httpx
 import pdfplumber
-from openai import OpenAI
 from youtube_transcript_api import YouTubeTranscriptApi
 from youtube_transcript_api.formatters import TextFormatter
 
@@ -87,43 +90,53 @@ def _describe_network_error(exc: Exception) -> str:
     return msg
 
 
+TRANSCRIBE_URL = "https://openrouter.ai/api/v1/audio/transcriptions"
+# The 2B model: about half the Nano model's errors when English and German mix.
+TRANSCRIBE_MODEL = "cohere/transcribe-2"
+
+
 def transcribe_voice(file_id: str) -> str:
-    """Download a Telegram voice note and transcribe it with Whisper."""
+    """Download a Telegram voice note and transcribe it (language auto-detected)."""
     try:
         audio_bytes = _download_bytes(file_id)
     except Exception as exc:
         raise RuntimeError(
             f"Could not download voice note from Telegram: {_describe_network_error(exc)}"
         ) from exc
+    return transcribe_audio(audio_bytes)
 
-    client = OpenAI(api_key=settings.openai_api_key)
 
-    with tempfile.NamedTemporaryFile(suffix=".ogg", delete=False) as tmp:
-        tmp.write(audio_bytes)
-        tmp_path = Path(tmp.name)
+def transcribe_audio(audio_bytes: bytes, filename: str = "voice.ogg") -> str:
+    if not settings.openrouter_api_key:
+        raise RuntimeError("Transcription failed: OPENROUTER_API_KEY is not set")
 
-    try:
-        delay = 2.0
-        last_exc: Exception | None = None
-        for attempt in range(3):
-            try:
-                with open(tmp_path, "rb") as audio_file:
-                    transcript = client.audio.transcriptions.create(
-                        model="whisper-1",
-                        file=audio_file,
-                    )
-                return transcript.text
-            except Exception as exc:
-                if _is_transient(exc) and attempt < 2:
-                    logger.warning("Whisper attempt %d/3 failed (%s) — retrying in %.0fs", attempt + 1, exc, delay)
-                    time.sleep(delay)
-                    delay *= 2
-                    last_exc = exc
-                    continue
-                raise RuntimeError(f"Whisper transcription failed: {_describe_network_error(exc)}") from exc
-        raise RuntimeError(f"Whisper transcription failed after retries: {_describe_network_error(last_exc)}") from last_exc  # type: ignore[arg-type]
-    finally:
-        tmp_path.unlink(missing_ok=True)
+    delay = 2.0
+    for attempt in range(3):
+        try:
+            r = httpx.post(
+                TRANSCRIBE_URL,
+                headers={"Authorization": f"Bearer {settings.openrouter_api_key}"},
+                data={"model": TRANSCRIBE_MODEL},
+                files={"file": (filename, audio_bytes, "audio/ogg")},
+                timeout=120,
+            )
+        except httpx.TransportError as exc:
+            error, retryable = _describe_network_error(exc), True
+        else:
+            if r.status_code == 200:
+                text = (r.json().get("text") or "").strip()
+                if not text:
+                    raise RuntimeError("Transcription failed: no speech recognised")
+                return text
+            error = f"HTTP {r.status_code}: {r.text[:300]}"
+            retryable = r.status_code == 429 or r.status_code >= 500
+        if retryable and attempt < 2:
+            logger.warning("Transcription attempt %d/3 failed (%s) — retrying in %.0fs", attempt + 1, error, delay)
+            time.sleep(delay)
+            delay *= 2
+            continue
+        raise RuntimeError(f"Transcription failed ({TRANSCRIBE_MODEL}): {error}")
+    raise AssertionError("unreachable")
 
 
 def _looks_like_blocked_content(text: str) -> bool:
@@ -138,6 +151,9 @@ def _looks_like_blocked_content(text: str) -> bool:
         "just a moment",  # Cloudflare
         "checking your browser",
         "please verify you are a human",
+        "making sure you're not a bot",
+        "making sure you&#39;re not a bot",
+        "protected by anubis",
         "captcha",
         "we use cookies",  # cookie-only pages
         "subscribe to continue reading",
@@ -154,6 +170,80 @@ def _looks_like_blocked_content(text: str) -> bool:
     if len(lines) < 3:
         return True
     return False
+
+
+def _fetch_anubis_raw(url: str) -> str | None:
+    """Fetch a public-inbox message behind an Anubis proof-of-work gate.
+
+    lore.kernel.org exposes the original message at ``/<message-id>/raw``.
+    The normal HTML and Jina Reader routes are protected by Anubis, but its
+    challenge is deliberately a small SHA-256 Hashcash-style computation.
+    Keep this fallback narrowly scoped to lore.kernel.org rather than trying
+    to bypass arbitrary anti-bot systems.
+    """
+    parsed = urlsplit(url)
+    if parsed.hostname != "lore.kernel.org":
+        return None
+
+    origin = f"{parsed.scheme}://{parsed.netloc}"
+    with httpx.Client(
+        headers={"User-Agent": "Mozilla/5.0 (compatible; ObsidianBridge/1.0)"},
+        follow_redirects=True,
+        timeout=30,
+    ) as client:
+        challenge_page = client.get(url)
+        match = re.search(
+            r'<script id="anubis_challenge" type="application/json">(.*?)</script>',
+            challenge_page.text,
+            re.DOTALL,
+        )
+        if not match:
+            return None
+
+        try:
+            challenge = json.loads(match.group(1))["challenge"]
+            difficulty = int(challenge["difficulty"])
+            random_data = challenge["randomData"]
+            challenge_id = challenge["id"]
+        except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
+            logger.warning("Could not parse Anubis challenge for %s: %s", url, exc)
+            return None
+
+        started = time.monotonic()
+        nonce = 0
+        prefix = "0" * difficulty
+        while True:
+            response = hashlib.sha256(f"{random_data}{nonce}".encode()).hexdigest()
+            if response.startswith(prefix):
+                break
+            nonce += 1
+
+        client.get(
+            f"{origin}/.within.website/x/cmd/anubis/api/pass-challenge",
+            params={
+                "id": challenge_id,
+                "response": response,
+                "nonce": nonce,
+                "redir": url,
+                "elapsedTime": int((time.monotonic() - started) * 1000),
+            },
+        )
+        raw = client.get(url.rstrip("/") + "/raw")
+        raw.raise_for_status()
+        if not raw.text.startswith("From ") and "Message-ID:" not in raw.text:
+            return None
+
+        message = email.message_from_bytes(raw.content, policy=email.policy.default)
+        body = message.get_body(preferencelist=("plain", "html"))
+        if body is None:
+            return None
+        content = body.get_content().strip()
+        headers = [
+            f"Subject: {message.get('Subject', '').strip()}",
+            f"From: {message.get('From', '').strip()}",
+            f"Date: {message.get('Date', '').strip()}",
+        ]
+        return "[Linux kernel mailing-list message]\n" + "\n".join(headers) + "\n\n" + content
 
 
 def fetch_url(url: str) -> tuple[str | None, bool]:
@@ -177,11 +267,23 @@ def fetch_url(url: str) -> tuple[str | None, bool]:
             logger.warning("Jina returned <200 chars for %s — marking fetch_failed", url)
             return None, True
         if _looks_like_blocked_content(text):
-            logger.warning("Jina returned blocked/paywall content for %s — marking fetch_failed", url)
+            logger.warning("Jina returned blocked/paywall content for %s", url)
+            fallback = _fetch_anubis_raw(url)
+            if fallback and len(fallback) >= JINA_MIN_LENGTH:
+                logger.info("Fetched %s through its lore.kernel.org raw message endpoint", url)
+                return fallback, False
+            logger.warning("No unblocked fallback available for %s — marking fetch_failed", url)
             return None, True
         return text, False
     except Exception as exc:
         logger.warning("Jina fetch failed for %s: %s", url, exc)
+        try:
+            fallback = _fetch_anubis_raw(url)
+        except Exception as fallback_exc:
+            logger.warning("Direct fallback failed for %s: %s", url, fallback_exc)
+            fallback = None
+        if fallback and len(fallback) >= JINA_MIN_LENGTH:
+            return fallback, False
         return None, True
 
 

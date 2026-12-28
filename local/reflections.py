@@ -8,6 +8,7 @@ and saves lightly-edited reflection notes to the vault.
 import json
 import logging
 import re
+import time
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -188,35 +189,84 @@ def gather_context(
 # ---------------------------------------------------------------------------
 
 
-def save_pending(state: dict, chain_id: str, message_id: int, context: str) -> None:
+def _prompt_key(chat_id: int | None, message_id: int) -> str:
+    return f"{chat_id}:{message_id}" if chat_id is not None else str(message_id)
+
+
+def save_pending(
+    state: dict, chain_id: str, message_id: int, context: str, chat_id: int | None = None
+) -> None:
     """Record a pending reflection in state dict."""
-    if "pending_reflections" not in state:
-        state["pending_reflections"] = {}
-    state["pending_reflections"][chain_id] = {
+    pending = {
         "chain_id": chain_id,
         "message_id": message_id,
+        "chat_id": chat_id,
         "context": context,
         "sent_at": datetime.now().isoformat(),
     }
+    # Keep the legacy chain-keyed view for /reflect list and compatibility,
+    # but make message ID the durable identity so repeated prompts in one
+    # chain do not overwrite older prompts.
+    state.setdefault("pending_reflections", {})[chain_id] = pending
+    state.setdefault("pending_reflections_by_message", {})[
+        _prompt_key(chat_id, message_id)
+    ] = pending
 
 
-def clear_pending(state: dict, chain_id: str) -> None:
+def migrate_pending_reflections(state: dict) -> None:
+    """Copy legacy chain-keyed prompts into the message-keyed index."""
+    by_message = state.setdefault("pending_reflections_by_message", {})
+    for data in state.get("pending_reflections", {}).values():
+        if not data.get("message_id"):
+            continue
+        chat_id = data.get("chat_id", settings.telegram_allowed_user_id)
+        data.setdefault("chat_id", chat_id)
+        by_message.setdefault(_prompt_key(chat_id, data["message_id"]), data)
+
+
+def clear_pending(
+    state: dict, chain_id: str, message_id: int | None = None, chat_id: int | None = None
+) -> None:
     """Remove a pending reflection from state dict."""
     pending = state.get("pending_reflections", {})
-    pending.pop(chain_id, None)
+    current = pending.get(chain_id)
+    if current and (message_id is None or current.get("message_id") == message_id):
+        pending.pop(chain_id, None)
+    by_message = state.get("pending_reflections_by_message", {})
+    target_id = str(message_id) if message_id is not None else None
+    if target_id is None and current:
+        target_id = _prompt_key(current.get("chat_id", chat_id), current.get("message_id"))
+    elif target_id is not None:
+        target_id = _prompt_key(chat_id, message_id)
+    if target_id is not None:
+        by_message.pop(target_id, None)
 
 
-def match_pending_reflection(state: dict, reply_msg_id: int) -> dict | None:
+def match_pending_reflection(
+    state: dict, reply_msg_id: int, chat_id: int | None = None
+) -> dict | None:
     """Check if a reply-to message_id matches any pending reflection."""
+    migrate_pending_reflections(state)
+    by_message = state.get("pending_reflections_by_message", {})
+    direct = by_message.get(_prompt_key(chat_id, reply_msg_id))
+    if not direct and chat_id is not None:
+        # Legacy entries may not have had a chat_id persisted.
+        direct = by_message.get(str(reply_msg_id))
+    if direct:
+        return direct
     for data in state.get("pending_reflections", {}).values():
-        if data.get("message_id") == reply_msg_id:
+        if data.get("message_id") == reply_msg_id and (
+            chat_id is None or data.get("chat_id") in (None, chat_id)
+        ):
             return data
     return None
 
 
-def expire_pending_reflections(state: dict, max_age_hours: int = 168) -> None:
+def expire_pending_reflections(state: dict, max_age_hours: int = 8760) -> None:
     """Remove pending reflections older than max_age_hours from state."""
+    migrate_pending_reflections(state)
     pending = state.get("pending_reflections", {})
+    by_message = state.get("pending_reflections_by_message", {})
     cutoff = datetime.now() - timedelta(hours=max_age_hours)
     expired = []
     for chain_id, data in pending.items():
@@ -228,7 +278,17 @@ def expire_pending_reflections(state: dict, max_age_hours: int = 168) -> None:
         except (KeyError, ValueError):
             expired.append(chain_id)
     for chain_id in expired:
-        pending.pop(chain_id, None)
+        data = pending.pop(chain_id, None)
+        if data:
+            by_message.pop(_prompt_key(data.get("chat_id"), data.get("message_id")), None)
+    for message_id, data in list(by_message.items()):
+        try:
+            sent_at = datetime.fromisoformat(data["sent_at"])
+        except (KeyError, TypeError, ValueError):
+            by_message.pop(message_id, None)
+            continue
+        if sent_at < cutoff:
+            by_message.pop(message_id, None)
 
 
 # ---------------------------------------------------------------------------
@@ -318,7 +378,7 @@ def send_reflection_prompt(
     if chain.get("context_strategy") == "revisit_note":
         pending_context = state.pop("pending_revisit_context", context)
 
-    save_pending(state, chain["id"], msg_id, pending_context)
+    save_pending(state, chain["id"], msg_id, pending_context, chat_id=chat_id)
 
     # For revisit chains, store the selected note filename and title for history tracking
     if chain.get("context_strategy") == "revisit_note":
@@ -372,14 +432,20 @@ def process_reflection_response(
     invoke_claude_fn,
     send_message_fn,
     state: dict,
-) -> None:
-    """Build a Haiku prompt to lightly format the response, invoke, save note."""
+    is_retry: bool = False,
+) -> bool:
+    """Build a Haiku prompt to lightly format the response, invoke, save note.
+
+    Returns True when the response is finished with (saved, or abandoned for a
+    reason retrying cannot fix) and False when Claude was unreachable, so the
+    caller can park the text and try again later.
+    """
     chain_id = pending["chain_id"]
     chain = find_chain(chain_id)
     if not chain:
         send_message_fn(chat_id, f"Reflection chain '{chain_id}' no longer exists.")
-        clear_pending(state, chain_id)
-        return
+        clear_pending(state, chain_id, pending.get("message_id"), pending.get("chat_id"))
+        return True
 
     # Load prompt template
     template_name = chain.get("prompt_template", "generic_prompt.md")
@@ -422,8 +488,15 @@ def process_reflection_response(
         stdout = invoke_claude_fn(prompt, hash(user_text) & 0xFFFFFFFF, vault_path, model="claude-haiku-4-5-20251001")
     except Exception as exc:
         logger.exception("Claude failed for reflection '%s'", chain_id)
-        send_message_fn(chat_id, f"Failed to save reflection: {exc}")
-        return
+        if not is_retry:
+            park_reflection(state, pending, user_text, chat_id)
+            send_message_fn(
+                chat_id,
+                f"Claude is unavailable ({exc}).\n"
+                f"Your reply is saved and will be written up automatically once it recovers — "
+                f"no need to send it again.",
+            )
+        return False
 
     # Parse SAVED: line
     filename = None
@@ -439,7 +512,74 @@ def process_reflection_response(
         logger.warning("Claude did not return SAVED: line for reflection '%s'. Output: %s", chain_id, stdout[:500])
         send_message_fn(chat_id, "Reflection processed but couldn't confirm the save. Check your vault.")
 
-    clear_pending(state, chain_id)
+    clear_pending(state, chain_id, pending.get("message_id"), pending.get("chat_id"))
+    return True
+
+
+# ---------------------------------------------------------------------------
+# Parked responses (survive a Claude outage)
+# ---------------------------------------------------------------------------
+
+# Claude auth on the box can break for hours (OPERATIONS.md §12c). A reply that
+# arrives during such a window is kept here rather than discarded: the text is
+# already transcribed, and asking for a voice note to be recorded again is the
+# one failure the user cannot undo.
+PARKED_RETRY_INTERVAL_S = 15 * 60
+PARKED_MAX_AGE_S = 48 * 3600
+
+
+def park_reflection(state: dict, pending: dict, user_text: str, chat_id: int) -> None:
+    """Keep a reply whose write-up failed, for the next drain to retry."""
+    parked = state.setdefault("parked_reflections", [])
+    parked.append({
+        "chain_id": pending["chain_id"],
+        "pending": pending,
+        "user_text": user_text,
+        "chat_id": chat_id,
+        "parked_at": time.time(),
+        "attempts": 1,
+        "next_attempt_at": time.time() + PARKED_RETRY_INTERVAL_S,
+    })
+    logger.info("Parked reflection '%s' for retry (%d parked)", pending["chain_id"], len(parked))
+
+
+def drain_parked_reflections(
+    state: dict, vault_path: str, invoke_claude_fn, send_message_fn,
+) -> dict:
+    """Retry every parked reply that is due. Returns the updated state."""
+    parked = state.get("parked_reflections") or []
+    if not parked:
+        return state
+
+    now = time.time()
+    still_parked = []
+    for item in parked:
+        if now - item.get("parked_at", now) > PARKED_MAX_AGE_S:
+            logger.warning("Giving up on parked reflection '%s'", item["chain_id"])
+            send_message_fn(
+                item["chat_id"],
+                f"Could not write up your '{item['chain_id']}' reply after 48h of retries. "
+                f"Here it is so nothing is lost:\n\n{item['user_text'][:3500]}",
+            )
+            continue
+
+        if now < item.get("next_attempt_at", 0):
+            still_parked.append(item)
+            continue
+
+        logger.info("Retrying parked reflection '%s' (attempt %d)", item["chain_id"], item.get("attempts", 1) + 1)
+        done = process_reflection_response(
+            item["pending"], item["user_text"], item["chat_id"], vault_path,
+            invoke_claude_fn, send_message_fn, state, is_retry=True,
+        )
+        if done:
+            continue
+        item["attempts"] = item.get("attempts", 0) + 1
+        item["next_attempt_at"] = now + PARKED_RETRY_INTERVAL_S
+        still_parked.append(item)
+
+    state["parked_reflections"] = still_parked
+    return state
 
 
 # ---------------------------------------------------------------------------
@@ -587,6 +727,7 @@ def _cmd_skip(chat_id: int, state: dict, send_message_fn) -> dict:
 
     skipped = list(pending.keys())
     state["pending_reflections"] = {}
+    state["pending_reflections_by_message"] = {}
 
     send_message_fn(chat_id, f"Skipped: {', '.join(skipped)}")
     return state
@@ -685,6 +826,10 @@ def _cmd_remove(sub_args: str, chat_id: int, state: dict, send_message_fn) -> di
         return state
 
     save_chains(new_chains)
+    migrate_pending_reflections(state)
+    for key, data in list(state.get("pending_reflections_by_message", {}).items()):
+        if data.get("chain_id") == chain_id:
+            state["pending_reflections_by_message"].pop(key, None)
     clear_pending(state, chain_id)
     send_message_fn(chat_id, f"Removed: {chain_id}")
     return state

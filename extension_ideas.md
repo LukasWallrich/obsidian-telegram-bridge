@@ -27,5 +27,6 @@
 - Prevents knowledge fragmentation.
 
 ## Voice-first interaction
-- `/brief` command: Claude reads recent notes, generates audio summary via TTS API.
-- Useful for commute listening.
+- Saved notes are read aloud already (see Spoken Notes in the README).
+- Still open: a `/brief` command that synthesises one audio digest across several
+  recent notes, rather than one file per note.
