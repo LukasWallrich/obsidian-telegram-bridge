@@ -18,6 +18,10 @@ class Settings(BaseSettings):
     jina_api_key: str = ""
     openrouter_api_key: str = ""  # voice transcription (required for voice notes) and speech synthesis
 
+    # Writes notes, spoken scripts, /ask answers and photo to-dos. The alias follows the newest Sonnet;
+    # set CLAUDE_MODEL in .env to a full ID such as claude-sonnet-5-6 to stay on one version.
+    claude_model: str = "sonnet"
+
     obsidian_vault_path: Path
     obsidian_resource_folder: str = "Resources/Saved"
     obsidian_todo_inbox: str = "todo-inbox.md"

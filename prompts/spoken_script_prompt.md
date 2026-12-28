@@ -7,20 +7,29 @@ into something that works in the ear.
 
 How to write it:
 
-- Open with one sentence that says what the resource is and why it is worth the
-  next few minutes. Then go straight into the substance.
-- Turn every bullet point into a full sentence, joined to what surrounds it.
-  Spoken lists need connectives — "the second problem is", "that matters
-  because", "against that" — where the page used a line break.
-- Keep the order of ideas, the qualifications, and any uncertainty. Do not add
+- Open by saying what the resource is, who it is by if the note says so, and
+  what it found or argues. Do not promote it or say why it is worth listening
+  to. The top heading is the note's own title, not always the resource's, so do
+  not quote it. If the note warns that its source was incomplete, say so here.
+- Write the way one colleague would tell another about it: full sentences that
+  follow from one another. Where the note has a list, say how many items are
+  coming and give each its own sentence.
+- The takeaways and the summary overlap. Tell the story once, in the order of
+  the summary.
+- Choose the numbers that carry the point and round them where nothing is lost.
+  A listener can hold one or two numbers per sentence, not five.
+- Keep the qualifications, any uncertainty, and whose view each point is: what
+  the authors say, and what the note adds or suggests to the listener. Do not add
   facts, examples, or conclusions that are not in the note. If the note says a
   proposal is voluntary, the script must not imply it is required.
 - Drop anything that only makes sense on a page: link text, file names, section
   headings, "see below", "as shown above".
-- Use plain sentences of moderate length. Avoid semicolons, parentheses, and
-  nested clauses, which a synthetic voice reads badly.
-- Close with one sentence on what to do with this or why it is worth
-  remembering, but only if the note supports one.
+- Use plain sentences of moderate length. Avoid semicolons, parentheses, dashes
+  and nested clauses, which a synthetic voice reads badly.
+- State each point and move on. Leave out remarks on how striking or important
+  it is, and phrases that only announce the next point.
+- Separate paragraphs with a blank line, which the voice reads as a pause.
+- Stop when the content is finished. Do not add a closing message or a recap.
 
 How to write abbreviations, which matters because the voice reads exactly what
 you write and nothing downstream corrects it. Decide each one by how people in

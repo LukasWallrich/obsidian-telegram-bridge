@@ -1,6 +1,6 @@
 # Obsidian Telegram Resource Bridge
 
-> **Warning:** This project is vibe-coded with [Claude Code](https://claude.ai/claude-code) and has no test suite. It works well for my personal workflow, but use it with care — review the code before trusting it with your vault.
+> **Warning:** This project is vibe-coded with [Claude Code](https://claude.ai/claude-code) and has only a few tests. It works well for my personal workflow, but use it with care — review the code before trusting it with your vault.
 
 ## Why?
 
@@ -46,6 +46,11 @@ Send content to Telegram and get a structured Obsidian note:
 
 Every note automatically includes semantically related notes from the vault as [[wikilinks]].
 
+The writing rules are in `prompts/note_prompt.md`, which is read afresh for every
+note. Notes, spoken scripts, `/ask` answers and photo to-dos use the newest Claude
+Sonnet through the CLI's `sonnet` alias. To stay on one version, set `CLAUDE_MODEL`
+in `.env` to a full model ID.
+
 ### Spoken Notes
 
 Every saved note is read aloud. Claude first rewrites its takeaways and summary
@@ -70,10 +75,10 @@ voices](https://lukaswallrich.github.io/openclaw_projects/projects/obsidian-voic
 Set `OPENROUTER_API_KEY` in `.env` to switch it on; without the key, notes are
 saved silently.
 
-Long scripts are split at sentence boundaries into 2,000-character requests, then
-joined and re-encoded. Every response is checked with ffprobe before it is kept:
-these endpoints answer HTTP 200 with error bodies and raw PCM often enough that
-trusting the status code produces silent files.
+Long scripts are split between paragraphs into requests of up to 2,000
+characters, then joined and re-encoded. Every response is checked with ffprobe
+before it is kept: these endpoints answer HTTP 200 with error bodies and raw PCM
+often enough that trusting the status code produces silent files.
 
 To narrate notes that were saved before this existed:
 

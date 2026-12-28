@@ -414,7 +414,7 @@ def process_image_todo(file_id: str, update_id: int, chat_id: int) -> None:
         env.pop("CLAUDECODE", None)
         with open(tmp_path) as f:
             result = subprocess.run(
-                ["claude", "--print", "--dangerously-skip-permissions", "--model", "claude-sonnet-4-6"],
+                ["claude", "--print", "--dangerously-skip-permissions", "--model", settings.claude_model],
                 stdin=f,
                 capture_output=True,
                 text=True,
@@ -942,9 +942,13 @@ def build_prompt(
 # ---------------------------------------------------------------------------
 
 
+# A note whose source has to be fetched again can take over four minutes.
+NOTE_TIMEOUT_SECONDS = 600
+
+
 def invoke_claude(
     prompt: str, session_id: int, vault_path: str,
-    model: str = "claude-sonnet-4-6", tools: str | None = None,
+    model: str = settings.claude_model, tools: str | None = None, timeout: int = 300,
 ) -> str:
     """
     Write prompt to /tmp file, pipe to claude CLI, return stdout.
@@ -966,7 +970,7 @@ def invoke_claude(
                 stdin=f,
                 capture_output=True,
                 text=True,
-                timeout=300,
+                timeout=timeout,
                 cwd=vault_path,
                 env=env,
             )
@@ -1075,7 +1079,7 @@ def process_session(session: list[dict]) -> None:
                 )
             return
 
-        stdout = invoke_claude(prompt, session_id, vault_path)
+        stdout = invoke_claude(prompt, session_id, vault_path, timeout=NOTE_TIMEOUT_SECONDS)
         filename = parse_saved_filename(stdout)
 
         if filename is None:

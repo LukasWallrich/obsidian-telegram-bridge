@@ -15,6 +15,7 @@ import logging
 import re
 import subprocess
 import tempfile
+import textwrap
 from pathlib import Path
 
 import httpx
@@ -39,29 +40,40 @@ _MARKDOWN_LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]+\)")
 
 
 def spoken_text(note_markdown: str) -> str:
-    """The part of a note worth reading aloud: its takeaways and summary."""
+    """The part of a note worth reading aloud: its title, takeaways and summary.
+
+    Everything up to the related notes counts, in case the summary runs on under a
+    heading of its own. Headings and bullets stay, so that the rewrite can tell the
+    sections apart.
+    """
     body = note_markdown
     if body.startswith("---"):
         end = body.find("---", 3)
         if end != -1:
             body = body[end + 3:]
 
-    wanted, keeping = [], False
+    title, wanted, keeping = "", [], False
     for line in body.split("\n"):
         heading = line.strip().lower()
         if heading.startswith("## "):
-            keeping = heading in ("## key takeaways", "## summary")
+            keeping = heading in ("## key takeaways", "## summary") or (
+                keeping and heading != "## related notes")
+            if keeping:
+                wanted.append(f"\n{line.strip()}\n")
             continue
-        if heading.startswith("#") or heading.startswith(">"):
-            continue
-        if keeping:
+        if heading.startswith("# ") and not title:
+            title = line.strip()
+        if keeping and not heading.startswith(">"):
             wanted.append(line)
 
-    text = "\n".join(wanted)
+    if not any(line.strip() and not line.strip().startswith("#") for line in wanted):
+        return ""
+
+    text = "\n".join([title, *wanted])
     text = _WIKILINK_RE.sub(lambda m: m.group(2) or m.group(1), text)
     text = _MARKDOWN_LINK_RE.sub(r"\1", text)
+    text = re.sub(r"^\s*\*\s+", "- ", text, flags=re.MULTILINE)
     text = re.sub(r"[*_`]", "", text)
-    text = re.sub(r"^\s*[-*]\s+", "", text, flags=re.MULTILINE)
     return re.sub(r"\n{2,}", "\n\n", text).strip()
 
 
@@ -96,19 +108,28 @@ def spoken_script(note_markdown: str, invoke_claude_fn, vault_path: str) -> str:
 
 
 def _chunks(text: str) -> list[str]:
-    """Split on sentence ends so no request exceeds the smallest provider limit."""
-    if len(text) <= MAX_CHUNK_CHARACTERS:
-        return [text]
-    sentences = re.split(r"(?<=[.!?])\s+", text)
-    chunks, current = [], ""
-    for sentence in sentences:
-        if current and len(current) + len(sentence) + 1 > MAX_CHUNK_CHARACTERS:
-            chunks.append(current)
-            current = sentence
+    """Split so that no request exceeds the smallest provider limit.
+
+    Each request is spoken on its own, so a cut in mid-paragraph is audible. Cuts
+    therefore fall between paragraphs, and the blank lines that the voice reads as
+    pauses are kept. Only a paragraph over the limit is split at sentence ends, and
+    only a sentence over the limit between words.
+    """
+    pieces: list[tuple[str, str]] = []  # (text, what joins it to the piece before)
+    for paragraph in re.split(r"\n\s*\n", text.strip()):
+        if len(paragraph) <= MAX_CHUNK_CHARACTERS:
+            pieces.append((paragraph, "\n\n"))
         else:
-            current = f"{current} {sentence}".strip()
-    if current:
-        chunks.append(current)
+            sentences = re.split(r"(?<=[.!?])\s+|(?<=[.!?][\"'”’)])\s+", paragraph)
+            parts = [p for s in sentences for p in textwrap.wrap(s, MAX_CHUNK_CHARACTERS)]
+            pieces += [(p, " " if i else "\n\n") for i, p in enumerate(parts)]
+
+    chunks: list[str] = []
+    for piece, joiner in pieces:
+        if chunks and len(chunks[-1]) + len(joiner) + len(piece) <= MAX_CHUNK_CHARACTERS:
+            chunks[-1] += joiner + piece
+        else:
+            chunks.append(piece)
     return chunks
 
 
@@ -126,17 +147,22 @@ def audio_duration(path: Path) -> float | None:
 
 
 def _speak_chunk(client: httpx.Client, model: str, voice: str, text: str, destination: Path) -> bool:
-    response = client.post(
-        SPEECH_URL,
-        headers={"Authorization": f"Bearer {settings.openrouter_api_key}"},
-        json={"model": model, "input": text, "voice": voice, "response_format": "mp3"},
-    )
+    try:
+        response = client.post(
+            SPEECH_URL,
+            headers={"Authorization": f"Bearer {settings.openrouter_api_key}"},
+            json={"model": model, "input": text, "voice": voice, "response_format": "mp3"},
+        )
+    except httpx.HTTPError as exc:
+        logger.warning("%s could not be reached: %r", model, exc)
+        return False
     if response.status_code != 200:
         logger.warning("%s returned HTTP %s: %s", model, response.status_code, response.text[:200])
         return False
     destination.write_bytes(response.content)
     seconds = audio_duration(destination)
-    if seconds is None or seconds < MIN_SECONDS_PER_CHUNK:
+    # A closing paragraph of a few words is a chunk of its own and can be this short.
+    if seconds is None or seconds < min(MIN_SECONDS_PER_CHUNK, len(text) / 60):
         logger.warning("%s returned %s that is not usable audio", model, seconds)
         return False
     return True

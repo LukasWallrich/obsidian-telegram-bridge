@@ -9,3 +9,5 @@ __pycache__/
 .DS_Store
 local/vault_index.json
 local/inbox/
+local/wiki_usage.jsonl
+venv-build.log
