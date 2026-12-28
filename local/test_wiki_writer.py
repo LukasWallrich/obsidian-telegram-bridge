@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
-from wiki_ingest import model_used, snapshot, stamp_writer  # noqa: E402
+from wiki_ingest import model_used, newest, snapshot, stamp_writer  # noqa: E402
 
 PAGE = """---
 type: concept
@@ -29,6 +29,14 @@ class WriterModelTests(unittest.TestCase):
         }}
         self.assertEqual(model_used(out), "claude-opus-5-6")
         self.assertEqual(model_used({}), "opus")
+
+    def test_checker_is_the_newest_listed_version(self):
+        models = [{"slug": slug, "visibility": seen} for slug, seen in (
+            ("gpt-7-astra", "list"), ("gpt-6.9-sol", "list"), ("gpt-6.10-sol", "list"),
+            ("gpt-6-sol", "list"), ("gpt-7-sol", "hide"), ("gpt-8-sol-mini", "list"))]
+        self.assertEqual(newest("sol", {"models": models}), "gpt-6.10-sol")
+        with self.assertRaises(ValueError):
+            newest("sol", {"models": []})
 
     def test_only_pages_written_in_this_run_are_stamped(self):
         with tempfile.TemporaryDirectory() as tmp:

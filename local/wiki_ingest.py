@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import difflib
+import functools
 import json
 import logging
 import re
@@ -40,7 +41,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(mess
 logger = logging.getLogger("wiki_ingest")
 
 WRITER_MODEL = "opus"  # newest Opus; stamp_writer records the version that answered
-CHECKER_MODEL = "gpt-6.1-sol"
+CHECKER_FAMILY = "sol"  # checker_model() looks up its newest version, as Codex has no alias for it
 INGEST_TIMEOUT = 45 * 60
 CHECK_TIMEOUT = 45 * 60
 
@@ -270,6 +271,28 @@ def cited_sources(vault: Path, pages: list[str]) -> list[str]:
     return sorted(slugs)
 
 
+def newest(family: str, catalog: dict) -> str:
+    """The highest version of `family` that Codex offers, e.g. gpt-6.2-sol."""
+    versions = {}
+    for entry in catalog.get("models", []):
+        m = re.fullmatch(rf"gpt-(\d+(?:\.\d+)*)-{re.escape(family)}", entry.get("slug", ""))
+        if m and entry.get("visibility") == "list":
+            versions[tuple(map(int, m.group(1).split(".")))] = entry["slug"]
+    if not versions:
+        raise ValueError(f"no {family} model in the list")
+    return versions[max(versions)]
+
+
+@functools.lru_cache(maxsize=1)
+def checker_model() -> str:
+    """The checker's full model ID. Call it before the writer runs, so a failure costs nothing."""
+    try:
+        proc = run_process(["codex", "debug", "models"], cwd=Path.home(), timeout=60)
+        return newest(CHECKER_FAMILY, json.loads(proc.stdout))
+    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        raise SystemExit(f"check: cannot look up the newest {CHECKER_FAMILY} model with `codex debug models`: {exc}")
+
+
 def run_check(vault: Path, pages: list[str], slugs: list[str],
               diffs: dict[str, str] | None = None) -> list[dict]:
     diffs = diffs or {}
@@ -309,11 +332,11 @@ def run_check(vault: Path, pages: list[str], slugs: list[str],
             prompt += f'\nRead {tmp/"bundle.txt"} completely once; it contains each full source once. Do not truncate evidence.' 
         (tmp / "schema.json").write_text(json.dumps(CHECK_SCHEMA))
         (tmp / "prompt.txt").write_text(prompt)
-        logger.info("check %d page(s) against %d source(s) with %s", len(pages), len(slugs), CHECKER_MODEL)
+        logger.info("check %d page(s) against %d source(s) with %s", len(pages), len(slugs), checker_model())
         with open(tmp / "log.txt", "w") as log:
             proc = run_process(
                 ["codex", "exec", "--skip-git-repo-check", "--sandbox", "read-only",
-                 "-m", CHECKER_MODEL, "-C", str(vault),
+                 "-m", checker_model(), "-C", str(vault),
                  "--output-schema", str(tmp / "schema.json"), "-o", str(tmp / "answer.json"), "-"],
                 input=prompt, cwd=vault, stdout=log, stderr=subprocess.STDOUT, timeout=CHECK_TIMEOUT,
             )
@@ -322,7 +345,7 @@ def run_check(vault: Path, pages: list[str], slugs: list[str],
             tail = (tmp / "log.txt").read_text()[-3000:]
             raise SystemExit(f"check failed (exit {proc.returncode}):\n{tail}")
         tokens = re.search(r"tokens used\s*\n\s*([\d,]+)", (tmp / "log.txt").read_text())
-        record_usage("check", CHECKER_MODEL, tokens=int(tokens.group(1).replace(",", "")) if tokens else None)
+        record_usage("check", checker_model(), tokens=int(tokens.group(1).replace(",", "")) if tokens else None)
         return json.loads(answer.read_text())["issues"]
 
 
@@ -400,7 +423,7 @@ def apply_issues(vault: Path, pages: list[str], issues: list[dict], today: str) 
 
     for page, text in texts.items():
         c = counts[page]
-        stamp = f"{{by: codex/{CHECKER_MODEL}, at: {today}, fixes: {c['fixes']}, unresolved: {c['unresolved']}}}"
+        stamp = f"{{by: codex/{checker_model()}, at: {today}, fixes: {c['fixes']}, unresolved: {c['unresolved']}}}"
         checked = yaml.safe_load(stamp)
         checked.update(body_sha256=body_hash(text), hash_basis="check")
         atomic_write(vault/page, set_checked(text, yaml.safe_dump(checked, default_flow_style=True, width=10000).strip()))
@@ -438,6 +461,7 @@ def main() -> int:
     if not (vault / "Attachments" / "wiki-sources" / args.slug / f"{args.slug}.md").exists():
         raise SystemExit(f"no source text at Attachments/wiki-sources/{args.slug}/{args.slug}.md")
 
+    if not args.resume: checker_model()
     with lock(vault, 'job'):
         with lock(vault, 'publish'): recover(vault)
         run = Run(vault, 'ingest', {'slug':args.slug}, resume=args.resume)
@@ -473,7 +497,7 @@ def main() -> int:
         run.restore_history()
         entries = writer_log.partition('\n')[2].strip()
         if entries: prepend_log(stage, entries)
-        prepend_log(stage, f'## [{today}] check | {args.slug}\n\nChecked {len(pages)} pages with codex/{CHECKER_MODEL}.\n\n'+'\n'.join(log_lines))
+        prepend_log(stage, f'## [{today}] check | {args.slug}\n\nChecked {len(pages)} pages with codex/{checker_model()}.\n\n'+'\n'.join(log_lines))
         repair_frontmatter(stage); clear_provisional(stage)
         tidy_descriptions(stage, lint(stage))
         from wiki_maintenance import rotate

@@ -22,7 +22,7 @@ import os
 import yaml
 from pathlib import Path
 
-from wiki_ingest import (CHECKER_MODEL, WRITER_MODEL, apply_issues, cited_sources,
+from wiki_ingest import (WRITER_MODEL, apply_issues, checker_model, cited_sources,
                          logger, model_used, prepend_log, record_usage, run_check, stamp_writer)
 from wiki_lint import lint, split_page, repair_frontmatter, FRONTMATTER_RE
 from wiki_runtime import Run, lock, recover, atomic_write, backup_wiki, claude_run, snapshot
@@ -77,6 +77,7 @@ def main() -> int:
         ap.error("Invalid question slug")
     if not args.resume and bool(args.refresh) == bool(args.question):
         ap.error("Provide a question or --refresh SLUG")
+    if not args.resume: checker_model()
     with lock(vault, 'job', blocking=not args.nonblocking):
         with lock(vault, 'publish'): recover(vault)
         run = Run(vault, 'query', {'refresh':args.refresh, 'question':args.question}, resume=args.resume)
@@ -171,7 +172,7 @@ def main() -> int:
         prepend_log(stage, f"## [{today}] query | {Path(page).stem}\n\n" +
                     (f"Refreshed `{page}`; archived previous answer as `{archive_rel}`." if rel else f"Created `{page}`.") )
         prepend_log(stage, f"## [{today}] check | {Path(page).stem}\n\nChecked 1 page against "
-                           f"{', '.join(slugs) or 'the wiki (no source claims)'} with codex/{CHECKER_MODEL}.\n\n" + "\n".join(log_lines))
+                           f"{', '.join(slugs) or 'the wiki (no source claims)'} with codex/{checker_model()}.\n\n" + "\n".join(log_lines))
         from wiki_maintenance import rotate
         modes = rotate(stage)
         problems = lint(stage)
