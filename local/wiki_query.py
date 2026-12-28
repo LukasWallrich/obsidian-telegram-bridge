@@ -23,7 +23,7 @@ import yaml
 from pathlib import Path
 
 from wiki_ingest import (CHECKER_MODEL, WRITER_MODEL, apply_issues, cited_sources,
-                         logger, prepend_log, record_usage, run_check)
+                         logger, model_used, prepend_log, record_usage, run_check, stamp_writer)
 from wiki_lint import lint, split_page, repair_frontmatter, FRONTMATTER_RE
 from wiki_runtime import Run, lock, recover, atomic_write, backup_wiki, claude_run, snapshot
 
@@ -108,7 +108,8 @@ def main() -> int:
             raise SystemExit(f"query: no JSON from claude (exit {proc.returncode}): {proc.stderr[-2000:]}")
         if proc.returncode or out.get("is_error"):
             raise SystemExit(f"query failed: {out.get('result')}")
-        record_usage("query", WRITER_MODEL, cost_usd=out.get("total_cost_usd"),
+        model = model_used(out)
+        record_usage("query", model, cost_usd=out.get("total_cost_usd"),
                      duration_s=round((out.get("duration_ms") or 0) / 1000), usage=out.get("usage"))
         matches = re.findall(r"^PAGE:[ \t]*(wiki/questions/[a-z0-9-]+\.md)[ \t]*$", out.get("result") or "", re.MULTILINE)
         if len(matches) != 1 or not (stage / matches[0]).is_file():
@@ -121,6 +122,7 @@ def main() -> int:
         missing = list(set(stage_before)-set(after))
         if unexpected or missing: raise SystemExit(f'query: writer changed other wiki files: {unexpected+missing}')
         repair_frontmatter(stage)
+        stamp_writer(stage, stage_before, model)
         fm, _ = split_page((stage / page).read_text())
         if not fm or fm.get("type") != "question":
             raise SystemExit("query: invalid question page")

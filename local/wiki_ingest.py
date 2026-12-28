@@ -39,7 +39,7 @@ from wiki_lint import FRONTMATTER_RE, clear_provisional, lint, repair_frontmatte
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 logger = logging.getLogger("wiki_ingest")
 
-WRITER_MODEL = "claude-opus-5-6"  # full ID, not an alias: every page records who wrote it
+WRITER_MODEL = "opus"  # newest Opus; stamp_writer records the version that answered
 CHECKER_MODEL = "gpt-6.1-sol"
 INGEST_TIMEOUT = 45 * 60
 CHECK_TIMEOUT = 45 * 60
@@ -205,7 +205,37 @@ def tidy_descriptions(vault: Path, issues: list[str]) -> None:
     atomic_write(vault/'wiki/index.md', index)
 
 
-def run_ingest(vault: Path, slug: str, capture: str | None, today: str) -> list[str]:
+def model_used(out: dict) -> str:
+    """The full ID of the model that did the work, from the CLI's JSON output."""
+    usage = out.get("modelUsage") or {}
+    if not usage:
+        return WRITER_MODEL
+    name, detail = max(usage.items(), key=lambda item: item[1].get("outputTokens", 0))
+    return detail.get("canonicalModel") or name
+
+
+def stamp_writer(vault: Path, before: dict[str, str], model: str) -> None:
+    """Record `model` in `generated.by` on every page this run wrote or edited.
+
+    The writer is only told its alias, so whatever name it put there is replaced.
+    Pages that merely gained a `Cited by` link keep the name of their writer.
+    """
+    for rel, text in snapshot(vault).items():
+        old = before.get(rel, "")
+        m = FRONTMATTER_RE.match(text)
+        if text == old or not m or not re.fullmatch(r"wiki/(?:sources|concepts|questions)/[a-z0-9-]+\.md", rel):
+            continue
+        generated = [(split_page(t)[0] or {}).get("generated") for t in (old, text)]
+        if canonical_body(text)[0] == canonical_body(old)[0] and generated[0] == generated[1]:
+            continue
+        head = re.sub(r"^generated:.*(?:\n[ \t]+.*)*",
+                      lambda block: re.sub(r"\bby:[^\n,}]*", f"by: claude-code/{model}", block.group(0), count=1),
+                      m.group(1), count=1, flags=re.MULTILINE)
+        atomic_write(vault / rel, f"---\n{head}\n---\n" + text[m.end():])
+
+
+def run_ingest(vault: Path, slug: str, capture: str | None, today: str) -> tuple[list[str], str]:
+    """Run the writer; return the pages it reports and the model that answered."""
     capture_line = f" Its capture note is Resources/Saved/{capture}.md." if capture else ""
     prompt = INGEST_PROMPT.format(slug=slug, capture_line=capture_line, today=today, model=WRITER_MODEL)
     logger.info("ingest %s with %s", slug, WRITER_MODEL)
@@ -221,14 +251,15 @@ def run_ingest(vault: Path, slug: str, capture: str | None, today: str) -> list[
     if proc.returncode or out.get("is_error"):
         raise SystemExit(f"ingest failed: {out.get('result')}")
     result = out.get("result") or ""
-    record_usage("ingest", WRITER_MODEL, slug=slug, cost_usd=out.get("total_cost_usd"),
+    model = model_used(out)
+    record_usage("ingest", model, slug=slug, cost_usd=out.get("total_cost_usd"),
                  duration_s=round((out.get("duration_ms") or 0) / 1000), usage=out.get("usage"))
     print(result)
     m = re.search(r"^PAGES:\s*(.+)$", result, re.MULTILINE)
     if not m:
         logger.warning("Missing PAGES line; discovering actual edits")
-        return []
-    return [p.strip().strip("`") for p in m.group(1).split(",") if p.strip()]
+        return [], model
+    return [p.strip().strip("`") for p in m.group(1).split(",") if p.strip()], model
 
 
 def cited_sources(vault: Path, pages: list[str]) -> list[str]:
@@ -417,8 +448,12 @@ def main() -> int:
         stage, before = run.stage, run.before
         stage_before = snapshot(stage)
         run_ingest.real_vault, run_ingest.artifacts = vault, run.path
-        reported = args.check_only or run_ingest(stage, args.slug, args.capture, today)
+        if args.check_only:
+            reported = args.check_only
+        else:
+            reported, model = run_ingest(stage, args.slug, args.capture, today)
         repair_frontmatter(stage)
+        if not args.check_only: stamp_writer(stage, stage_before, model)
         after = snapshot(stage)
         validate_writer(stage_before, after)
         actual = sorted(p for p in after if re.fullmatch(r'wiki/(?:sources|concepts|questions)/[a-z0-9-]+\.md', p) and

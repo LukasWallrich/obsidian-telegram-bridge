@@ -50,7 +50,8 @@ The writing rules are in `prompts/note_prompt.md`, which is read afresh for ever
 note. Notes, spoken scripts, `/ask` answers and photo to-dos use the newest Claude
 Sonnet through the CLI's `sonnet` alias. To stay on one version, set `CLAUDE_MODEL`
 in `.env` to a full model ID. Reflections and revisit questions follow the newest
-Haiku and Opus in the same way.
+Haiku and Opus in the same way, and so does the wiki, where each page records the
+version that wrote it.
 
 ### Spoken Notes
 
