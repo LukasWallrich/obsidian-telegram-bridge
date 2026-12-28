@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
-from wiki_ingest import model_used, newest, snapshot, stamp_writer  # noqa: E402
+from wiki_ingest import model_used, newest, prepend_log, snapshot, stamp_writer  # noqa: E402
 
 PAGE = """---
 type: concept
@@ -57,6 +57,16 @@ class WriterModelTests(unittest.TestCase):
             self.assertIn(f"\n  by: claude-code/{writer}\n  at: 2026-10-01\n",
                           after[f"wiki/concepts/{name}.md"], name)
         self.assertIn("New text, by: a colleague.", after["wiki/concepts/edited.md"])
+
+    def test_log_entries_go_below_the_archive_links(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "wiki" / "log.md"
+            log.parent.mkdir()
+            log.write_text("# Wiki log\n\n- [[log-2026-09]]\n")
+            for entry in ("## [2026-10-01] ingest | a", "## [2026-10-02] ingest | b"):
+                prepend_log(Path(tmp), entry + "\n\nText.\n")
+            self.assertEqual(log.read_text(), "# Wiki log\n\n- [[log-2026-09]]\n\n"
+                             "## [2026-10-02] ingest | b\n\nText.\n\n## [2026-10-01] ingest | a\n\nText.\n")
 
 
 if __name__ == "__main__":

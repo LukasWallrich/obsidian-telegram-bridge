@@ -439,8 +439,9 @@ def apply_issues(vault: Path, pages: list[str], issues: list[dict], today: str) 
 def prepend_log(vault: Path, entry: str) -> None:
     log = vault / "wiki" / "log.md"
     text = log.read_text(encoding="utf-8")
-    head, _, rest = text.partition("\n")
-    log.write_text(f"{head}\n\n{entry.rstrip()}\n{rest}", encoding="utf-8")
+    first = re.search(r"^## \[", text, re.MULTILINE)  # the title and archive links stay on top
+    at = first.start() if first else len(text)
+    log.write_text(f"{text[:at].rstrip()}\n\n{entry.strip()}\n\n{text[at:]}".rstrip() + "\n", encoding="utf-8")
 
 
 def main() -> int:
