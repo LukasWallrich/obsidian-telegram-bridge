@@ -16,7 +16,7 @@ Telegram Bot API  ← stores updates for up to 24h while Mac is offline
 local/poller.py
   1. Fetches updates, groups messages into sessions (>5 min gap = new session)
   2. Waits 90s for composing, or /save to process immediately
-  3. Downloads media (voice→Whisper, PDF→text, image→/tmp)
+  3. Downloads media (voice→text via OpenRouter, PDF→text, image→/tmp)
   4. Fetches URLs via Jina Reader (YouTube transcripts when available)
   5. Finds semantically related notes via the headless vault index (bge-micro-v2)
   6. Pipes prompt to Claude CLI → structured Markdown note
@@ -39,7 +39,7 @@ Send content to Telegram and get a structured Obsidian note:
 | **URL** | Fetched via Jina Reader, summarised by Claude |
 | **PDF** | Text extracted, original saved to `Attachments/`, embedded in note |
 | **Image** | Saved to `Attachments/`, described by Claude vision (add "transcribe" to caption for full text extraction) |
-| **Voice note** | Transcribed by Whisper, used as context for summarisation |
+| **Voice note** | Transcribed by Cohere Transcribe 2 via OpenRouter, used as context for summarisation |
 | **Text document** (.md, .txt) | Content extracted, saved to `Attachments/` |
 | **Plain text** | Used as context alongside other messages |
 | **Combinations** | URL + voice note = summary + personal context |
@@ -49,7 +49,8 @@ Every note automatically includes semantically related notes from the vault as [
 The writing rules are in `prompts/note_prompt.md`, which is read afresh for every
 note. Notes, spoken scripts, `/ask` answers and photo to-dos use the newest Claude
 Sonnet through the CLI's `sonnet` alias. To stay on one version, set `CLAUDE_MODEL`
-in `.env` to a full model ID.
+in `.env` to a full model ID. Reflections and revisit questions follow the newest
+Haiku and Opus in the same way.
 
 ### Spoken Notes
 
@@ -129,7 +130,7 @@ The prompt instructs the model to ground every question in something concrete an
 
 Config (`local/revisit.py`):
 
-- **Model:** `claude-opus-4-8` (chosen over Haiku/Sonnet after side-by-side testing — sharper, more incisive questions and, for this single-shot use, faster and only twice a week so cost is negligible).
+- **Model:** the newest Claude Opus, through the `opus` alias (Opus was chosen over Haiku/Sonnet after side-by-side testing — sharper, more incisive questions and, for this single-shot use, faster and only twice a week so cost is negligible).
 - **Context growth:** bounded by the note's own revisit count. Every revisit is always included in full — none are dropped. When a note passes **5** revisits a log line flags it (`consider summarising older ones`); summarise-and-cache of old revisits is a planned optimisation for that case.
 - Prompt template: `prompts/reflections/revisit_provocations_prompt.md`.
 
@@ -158,7 +159,7 @@ Each saved note is rendered as a standalone HTML page with UUID-based URLs, depl
 claude_knowledge/
 ├── local/
 │   ├── poller.py           # Main loop: poll, group sessions, invoke Claude
-│   ├── media.py            # Voice (Whisper), URL (Jina), PDF, image handlers
+│   ├── media.py            # Voice (OpenRouter), URL (Jina), PDF, image handlers
 │   ├── pages.py            # Render notes to HTML, publish to GitHub Pages
 │   ├── tts.py              # Read a note aloud (Fish Audio S3 Pro, Kokoro fallback)
 │   ├── backfill_audio.py   # One-off: narrate notes saved before tts.py existed
@@ -212,7 +213,7 @@ pip install -r requirements.txt
 
 ```bash
 cp .env.example .env
-# Fill in: TELEGRAM_BOT_TOKEN, TELEGRAM_ALLOWED_USER_ID, OPENAI_API_KEY,
+# Fill in: TELEGRAM_BOT_TOKEN, TELEGRAM_ALLOWED_USER_ID, OPENROUTER_API_KEY,
 #          JINA_API_KEY, OBSIDIAN_VAULT_PATH
 ```
 

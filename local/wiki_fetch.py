@@ -31,7 +31,7 @@ from media import fetch_url, fetch_youtube_transcript, is_youtube_url
 from wiki_lint import split_page
 from wiki_runtime import run_process
 
-CLASSIFIER_MODEL = "claude-sonnet-5"
+CLASSIFIER_MODEL = "sonnet"
 MIN_WORDS = 300
 EMBED_RE = re.compile(r"!\[\[(Attachments/[^\]|]+\.(?:md|pdf))\]\]")
 

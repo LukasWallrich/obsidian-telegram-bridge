@@ -39,7 +39,7 @@ from wiki_lint import FRONTMATTER_RE, clear_provisional, lint, repair_frontmatte
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 logger = logging.getLogger("wiki_ingest")
 
-WRITER_MODEL = "claude-opus-5-5"
+WRITER_MODEL = "claude-opus-5-6"  # full ID, not an alias: every page records who wrote it
 CHECKER_MODEL = "gpt-6.1-sol"
 INGEST_TIMEOUT = 45 * 60
 CHECK_TIMEOUT = 45 * 60
@@ -175,7 +175,7 @@ def slugs_to_check(vault: Path, pages: list[str], diffs: dict[str, str], ingeste
     return sorted(slugs)
 
 
-TIDY_MODEL = "claude-sonnet-5"
+TIDY_MODEL = "sonnet"
 TIDY_PROMPT = """Read wiki/CLAUDE.md for this wiki's conventions. For each page listed below, rewrite the frontmatter `description` as one plain sentence of at most 40 words saying what the page covers, based on its body, and make the page's line in wiki/index.md describe it in the same terms (keep its wikilink, section and any '(provisional)' marker). Change ONLY those description fields and index lines: no page bodies, no other frontmatter field (leave updated, generated and checked exactly as they are), no other file. Wrap each description in double quotes and use no double quotes inside it. UK spelling, no em dashes. Reply DONE.
 
 {pages}"""

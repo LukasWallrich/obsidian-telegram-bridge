@@ -485,7 +485,7 @@ def process_reflection_response(
     target_dir.mkdir(parents=True, exist_ok=True)
 
     try:
-        stdout = invoke_claude_fn(prompt, hash(user_text) & 0xFFFFFFFF, vault_path, model="claude-haiku-4-5-20251001")
+        stdout = invoke_claude_fn(prompt, hash(user_text) & 0xFFFFFFFF, vault_path, model="haiku")
     except Exception as exc:
         logger.exception("Claude failed for reflection '%s'", chain_id)
         if not is_retry:

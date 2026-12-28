@@ -175,7 +175,7 @@ def parse_note_sections(note_path: Path) -> dict:
     # Extract Key Takeaways section
     takeaways = ""
     takeaway_match = re.search(
-        r"## Key Takeaways\n((?:[-*] .+\n?)+)", content
+        r"## Key Takeaways\s*\n((?:[-*] .+\n?)+)", content
     )
     if takeaway_match:
         takeaways = takeaway_match.group(1).strip()
@@ -387,7 +387,7 @@ def _generate_provocations(
     try:
         result = invoke_claude_fn(
             prompt, hash(title) & 0xFFFFFFFF, vault_path,
-            model="claude-opus-4-8", tools="",
+            model="opus", tools="",
         )
     except Exception:
         logger.exception("Provocation generation failed")
@@ -418,7 +418,9 @@ def format_revisit_telegram_message(context: dict) -> str:
         lines.append(f"\nWhy you saved this:\n> {context['why_saved']}")
 
     if context["takeaways"]:
-        lines.append(f"\nKey takeaways:\n{context['takeaways']}")
+        # Telegram gets plain text, so drop the bold and italic marks but keep "* " bullets.
+        plain = re.sub(r"\*(?=\S)|(?<=\S)\*", "", context["takeaways"])
+        lines.append(f"\nKey takeaways:\n{plain}")
 
     if context["related_notes"]:
         lines.append("\nConnected notes:")
